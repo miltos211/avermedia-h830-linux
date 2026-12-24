@@ -5,6 +5,7 @@
    Copyright (C) 2008 <srinivasa.deevi at conexant dot com>
 		Based on em28xx driver
 		Based on Cx23885 driver
+   Modified 2026 for the AVerMedia H830
 
  */
 
@@ -65,6 +66,9 @@ static inline bool is_tuner(struct cx231xx *dev, struct cx231xx_i2c *bus,
 
 	return true;
 }
+
+/* Bytes per transfer for a split I2C write, as in the Windows driver. */
+#define CX231XX_I2C_CHUNK	16
 
 /*
  * cx231xx_i2c_send_bytes()
@@ -159,6 +163,43 @@ static int cx231xx_i2c_send_bytes(struct i2c_adapter *i2c_adap,
 		bus->i2c_nostop = 0;
 		bus->i2c_reserve = 0;
 
+	} else if (dev->model == CX231XX_BOARD_AVERMEDIA_H830 &&
+		   msg->len > CX231XX_I2C_CHUNK) {
+		/*
+		 * Too long for one control transfer: split it and keep the I2C
+		 * transaction open, like the XC5000 path above. No byte is
+		 * taken as a sub-address here, the AF9033's command frames need
+		 * every one.
+		 */
+		size = msg->len;
+		loop = 0;
+
+		do {
+			u16 chunk = min_t(u16, size, CX231XX_I2C_CHUNK);
+
+			req_data.dev_addr = msg->addr;
+			req_data.direction = msg->flags;
+			req_data.saddr_len = 0;
+			req_data.saddr_dat = 0;
+			req_data.buf_size = chunk;
+			req_data.p_buffer = msg->buf + loop * CX231XX_I2C_CHUNK;
+
+			bus->i2c_nostop = (size > chunk) ? 1 : 0;
+			bus->i2c_reserve = (loop == 0) ? 0 : 1;
+
+			status = dev->cx231xx_send_usb_command(bus, &req_data);
+			if (status < 0)
+				break;
+
+			size -= chunk;
+			loop++;
+		} while (size > 0);
+
+		/* Clear on every exit path, including the error one, or the
+		 * next unrelated transfer inherits a half-open transaction.
+		 */
+		bus->i2c_nostop = 0;
+		bus->i2c_reserve = 0;
 	} else {		/* regular case */
 
 		/* prepare xfer_data struct */
@@ -506,6 +547,7 @@ void cx231xx_do_i2c_scan(struct cx231xx *dev, int i2c_port)
 
 	dev->i2c_scan_running = false;
 }
+EXPORT_SYMBOL_GPL(cx231xx_do_i2c_scan);
 
 /*
  * cx231xx_i2c_register()

@@ -7,6 +7,7 @@
 	Based on em28xx driver
 	Based on cx23885 driver
 	Based on cx88 driver
+   Modified 2026 for the AVerMedia H830
 
  */
 
@@ -72,6 +73,16 @@ MODULE_PARM_DESC(card, "card type");
 MODULE_PARM_DESC(video_nr, "video device numbers");
 MODULE_PARM_DESC(vbi_nr, "vbi device numbers");
 MODULE_PARM_DESC(radio_nr, "radio device numbers");
+
+static int fm_audio = 1;
+module_param(fm_audio, int, 0644);
+MODULE_PARM_DESC(fm_audio,
+		 "When tuning the radio, configure the audio decoder for FM (1, default) or leave it untouched (0)");
+
+static int agc_mux = -1;
+module_param(agc_mux, int, 0644);
+MODULE_PARM_DESC(agc_mux,
+		 "Value to drive onto the analog/digital AGC select GPIO when tuning the radio (0 or 1); -1 leaves it alone");
 
 static unsigned int video_debug;
 module_param(video_debug, int, 0644);
@@ -709,6 +720,138 @@ u8 cx231xx_is_buffer_done(struct cx231xx *dev, struct cx231xx_dmaqueue *dma_q)
 	Videobuf operations
    ------------------------------------------------------------------*/
 
+/*
+ * Mainline sets up the hardware in open(). Here any program that opens a node,
+ * udev included, would then switch the bridge to analog TV in the middle of a
+ * DVB recording. So it happens on first use.
+ *
+ * Streams hold their own reference, because vb2 can start file I/O before it
+ * sets an owner.
+ */
+struct cx231xx_fh {
+	struct v4l2_fh fh; /* first, freed by v4l2_fh_release() */
+	bool configured;
+};
+
+static void cx231xx_claim_handle(struct cx231xx *dev, struct file *file)
+{
+	struct cx231xx_fh *fh;
+
+	if (!file || dev->model != CX231XX_BOARD_AVERMEDIA_H830)
+		return;
+	fh = file->private_data;
+	if (!fh->configured) {
+		fh->configured = true;
+		dev->analog_users++;
+	}
+}
+
+int cx231xx_prepare_analog(struct cx231xx *dev, enum h830_mode mode)
+{
+	int ret;
+
+	if (dev->state & DEV_DISCONNECTED)
+		return -ENODEV;
+	if (dev->analog_configured)
+		return dev->mode_held == mode ? 0 : -EBUSY;
+
+	ret = cx231xx_mode_acquire(dev, mode);
+	if (ret)
+		return ret;
+
+	dev->mode_tv = 0;
+	ret = cx231xx_set_power_mode(dev, dev->board.external_av ?
+				     POLARIS_AVMODE_ENXTERNAL_AV :
+				     POLARIS_AVMODE_ANALOGT_TV);
+	if (ret >= 0)
+		ret = cx231xx_set_video_alternate(dev);
+	if (ret >= 0)
+		ret = cx231xx_h830_set_agc(dev, true);
+	if (ret < 0) {
+		dev->power_mode = -1;
+		dev->video_mode.alt = -1;
+		cx231xx_mode_release(dev, mode);
+		return ret;
+	}
+
+	/* Needed, since GPIO might have disabled power of some i2c device */
+	cx231xx_config_i2c(dev);
+
+	/* device needs to be initialized before isoc transfer */
+	dev->video_input = dev->video_input > 2 ? 2 : dev->video_input;
+
+	dev->analog_configured = true;
+	dev->mode_held = mode;
+	return 0;
+}
+
+int cx231xx_prepare_tv(struct cx231xx *dev, struct file *file)
+{
+	int ret;
+
+	ret = cx231xx_prepare_analog(dev, H830_MODE_ANALOG_TV);
+	if (ret)
+		return ret;
+	cx231xx_claim_handle(dev, file);
+
+	/*
+	 * Otherwise a return to FM would run with the TV settings in the DIF.
+	 */
+	dev->radio_configured = false;
+	dev->active_mode = V4L2_TUNER_ANALOG_TV;
+	return 0;
+}
+
+int cx231xx_prepare_radio(struct cx231xx *dev, struct file *file)
+{
+	int ret;
+
+	ret = cx231xx_prepare_analog(dev, H830_MODE_FM);
+	if (ret)
+		return ret;
+	cx231xx_claim_handle(dev, file);
+
+	if (dev->radio_configured)
+		return 0;
+
+	cx231xx_videodbg("configuring the FM path\n");
+
+	/*
+	 * Mainline reads active_mode in three places but never sets it, so its
+	 * FM branches are never reached.
+	 */
+	dev->active_mode = V4L2_TUNER_RADIO;
+
+	call_all(dev, tuner, s_radio);
+
+	/*
+	 * Never driven for this board otherwise. The polarity differs per
+	 * board.
+	 */
+	if (agc_mux >= 0)
+		cx231xx_set_agc_analog_digital_mux_select(dev, agc_mux);
+
+	/*
+	 * dev->norm and not DIF_USE_BASEBAND: this writes the standard's
+	 * registers first, then the FM value of DIF_MISC_CTRL on top.
+	 */
+	cx231xx_dif_set_standard(dev, dev->norm);
+
+	if (fm_audio) {
+		ret = cx231xx_set_audio_decoder_input(dev,
+						      AUDIO_INPUT_TUNER_FM);
+		if (ret < 0)
+			return ret;
+
+		ret = cx231xx_unmute_audio(dev);
+		if (ret < 0)
+			return ret;
+	}
+
+	dev->radio_configured = true;
+	return 0;
+}
+
 static int queue_setup(struct vb2_queue *vq,
 		       unsigned int *nbuffers, unsigned int *nplanes,
 		       unsigned int sizes[], struct device *alloc_devs[])
@@ -768,7 +911,12 @@ static int start_streaming(struct vb2_queue *vq, unsigned int count)
 	int ret = 0;
 
 	vidq->sequence = 0;
-	dev->mode_tv = 0;
+
+	ret = cx231xx_prepare_tv(dev, NULL);
+	if (ret) {
+		return_all_buffers(dev, VB2_BUF_STATE_QUEUED);
+		return ret;
+	}
 
 	cx231xx_enable_analog_tuner(dev);
 	if (dev->USE_ISO)
@@ -781,8 +929,12 @@ static int start_streaming(struct vb2_queue *vq, unsigned int count)
 					CX231XX_NUM_BUFS,
 					dev->video_mode.max_pkt_size,
 					cx231xx_bulk_copy);
-	if (ret)
+	if (ret) {
 		return_all_buffers(dev, VB2_BUF_STATE_QUEUED);
+		cx231xx_release_analog_mode(dev);
+		return ret;
+	}
+	dev->analog_users++;
 	call_all(dev, video, s_stream, 1);
 	return ret;
 }
@@ -791,8 +943,16 @@ static void stop_streaming(struct vb2_queue *vq)
 {
 	struct cx231xx *dev = vb2_get_drv_priv(vq);
 
-	call_all(dev, video, s_stream, 0);
+	if (!(dev->state & DEV_DISCONNECTED)) {
+		call_all(dev, video, s_stream, 0);
+		if (dev->USE_ISO)
+			cx231xx_uninit_isoc(dev);
+		else
+			cx231xx_uninit_bulk(dev);
+	}
 	return_all_buffers(dev, VB2_BUF_STATE_ERROR);
+	dev->analog_users--;
+	cx231xx_release_analog_mode(dev);
 }
 
 static const struct vb2_ops cx231xx_video_qops = {
@@ -931,12 +1091,17 @@ static int vidioc_s_std(struct file *file, void *priv, v4l2_std_id norm)
 	struct v4l2_subdev_format format = {
 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
 	};
+	int rc;
 
 	if (dev->norm == norm)
 		return 0;
 
 	if (vb2_is_busy(&dev->vidq) || vb2_is_busy(&dev->vbiq))
 		return -EBUSY;
+
+	rc = cx231xx_prepare_tv(dev, file);
+	if (rc)
+		return rc;
 
 	dev->norm = norm;
 
@@ -1066,13 +1231,24 @@ int cx231xx_g_input(struct file *file, void *priv, unsigned int *i)
 int cx231xx_s_input(struct file *file, void *priv, unsigned int i)
 {
 	struct cx231xx *dev = video_drvdata(file);
+	int rc;
 
-	dev->mode_tv = 0;
 
 	if (i >= MAX_CX231XX_INPUT)
 		return -EINVAL;
 	if (0 == INPUT(i)->type)
 		return -EINVAL;
+
+	if (dev->model == CX231XX_BOARD_AVERMEDIA_H830 && i != dev->video_input) {
+		struct cx231xx_fh *fh = file->private_data;
+
+		if (dev->analog_users > fh->configured)
+			return -EBUSY;
+	}
+
+	rc = cx231xx_prepare_tv(dev, file);
+	if (rc)
+		return rc;
 
 	video_mux(dev, i);
 
@@ -1086,6 +1262,10 @@ int cx231xx_s_input(struct file *file, void *priv, unsigned int i)
 
 	return 0;
 }
+
+/* TDA18271 limits from tda18271-fe.c, in 62.5 kHz TV units. */
+#define H830_TV_MIN_FREQ (45U * 16)
+#define H830_TV_MAX_FREQ (864U * 16)
 
 int cx231xx_g_tuner(struct file *file, void *priv, struct v4l2_tuner *t)
 {
@@ -1101,6 +1281,10 @@ int cx231xx_g_tuner(struct file *file, void *priv, struct v4l2_tuner *t)
 	t->rangehigh = 0xffffffffUL;
 	t->signal = 0xffff;	/* LOCKED */
 	call_all(dev, tuner, g_tuner, t);
+	if (dev->model == CX231XX_BOARD_AVERMEDIA_H830) {
+		t->rangelow = H830_TV_MIN_FREQ;
+		t->rangehigh = H830_TV_MAX_FREQ;
+	}
 
 	return 0;
 }
@@ -1120,9 +1304,136 @@ int cx231xx_g_frequency(struct file *file, void *priv,
 	if (f->tuner)
 		return -EINVAL;
 
+	/* tuner-core keeps TV and CAP_LOW radio frequencies separately. */
+	if (dev->model == CX231XX_BOARD_AVERMEDIA_H830)
+		return tuner_call(dev, tuner, g_frequency, f);
+
 	f->frequency = dev->ctl_freq;
 
 	return 0;
+}
+
+#define CX231XX_FM_LOOK_MS	200	/* between looks after a tune */
+#define CX231XX_FM_LOOKS	5	/* then only once a second */
+#define CX231XX_FM_PILOT_MIN	2000
+#define CX231XX_FM_PILOT_RATIO	20
+
+/*
+ * The audio firmware refuses some perfectly clean stations: byte 1 of
+ * STD_DET_STATUS is then not 0x0e, and stereo stays as the previous station had
+ * it. It still measures the pilot (DFT2) and a reference next to it (DFT1), so
+ * compare those. The firmware wants a ratio of 10, but an empty frequency
+ * reaches that now and then. Clean stations give 45 or more.
+ */
+static int cx231xx_fm_read_stereo(struct cx231xx *dev, bool *accepted,
+				  bool *stereo)
+{
+	u32 status, pilot, ref;
+	int ret;
+
+	ret = cx231xx_vid_blk_read_word(dev, STD_DET_STATUS, &status);
+	if (ret < 0)
+		return ret;
+	*accepted = ((status >> 8) & 0xff) == 0x0e;
+	if (*accepted) {
+		*stereo = (status & 0xff) == 1;
+		return 0;
+	}
+
+	ret = cx231xx_vid_blk_read_word(dev, DFT2_STATUS, &pilot);
+	if (ret < 0)
+		return ret;
+	ret = cx231xx_vid_blk_read_word(dev, DFT1_STATUS, &ref);
+	if (ret < 0)
+		return ret;
+	pilot &= FLD_DFT2_RESULT;
+	ref &= FLD_DFT1_RESULT;
+	*stereo = pilot > CX231XX_FM_PILOT_MIN &&
+		  pilot / CX231XX_FM_PILOT_RATIO > ref;
+	return 0;
+}
+
+/* What the firmware does itself on a station it accepts. */
+static int cx231xx_fm_set_stereo(struct cx231xx *dev, bool stereo)
+{
+	u32 val;
+	int ret;
+
+	ret = cx231xx_vid_blk_read_word(dev, DPLL_CTRL2, &val);
+	if (ret < 0)
+		return ret;
+	val &= ~FLD_PLL_PILOT_DET;
+	if (stereo)
+		val |= FLD_PLL_PILOT_DET;
+	ret = cx231xx_vid_blk_write_word(dev, DPLL_CTRL2, val);
+	if (ret < 0)
+		return ret;
+	return cx231xx_vid_blk_write_word(dev, DEMATRIX_CTL,
+					  stereo ? 0x00820000 : 0x00800000);
+}
+
+/*
+ * Stereo needs two looks that agree and is then kept until the next tune: the
+ * firmware's verdict can flicker on a clean station.
+ */
+static void cx231xx_fm_stereo_work(struct work_struct *work)
+{
+	struct cx231xx *dev = container_of(to_delayed_work(work),
+					   struct cx231xx, fm_stereo_work);
+	bool accepted, stereo;
+
+	mutex_lock(&dev->lock);
+	if ((dev->state & DEV_DISCONNECTED) || !dev->radio_configured ||
+	    dev->active_mode != V4L2_TUNER_RADIO)
+		goto out;
+
+	if (cx231xx_fm_read_stereo(dev, &accepted, &stereo) < 0)
+		goto out;
+	dev->fm_looks++;
+	dev->fm_hits = stereo ? dev->fm_hits + 1 : 0;
+
+	if (dev->fm_hits >= 2) {
+		if (accepted || cx231xx_fm_set_stereo(dev, true) >= 0)
+			dev->fm_stereo = true;
+		goto out;
+	}
+	/* Do not leave the previous station's stereo on noise. */
+	if (dev->fm_looks == CX231XX_FM_LOOKS && !stereo && !accepted)
+		cx231xx_fm_set_stereo(dev, false);
+
+	schedule_delayed_work(&dev->fm_stereo_work,
+			      msecs_to_jiffies(dev->fm_looks < CX231XX_FM_LOOKS ?
+					       CX231XX_FM_LOOK_MS : 1000));
+out:
+	mutex_unlock(&dev->lock);
+}
+
+void cx231xx_init_fm_stereo(struct cx231xx *dev)
+{
+	INIT_DELAYED_WORK(&dev->fm_stereo_work, cx231xx_fm_stereo_work);
+}
+
+static void cx231xx_fm_tuned(struct cx231xx *dev)
+{
+	if (dev->model != CX231XX_BOARD_AVERMEDIA_H830 || !fm_audio)
+		return;
+	dev->fm_stereo = false;
+	dev->fm_looks = 0;
+	dev->fm_hits = 0;
+	mod_delayed_work(system_wq, &dev->fm_stereo_work,
+			 msecs_to_jiffies(CX231XX_FM_LOOK_MS));
+}
+
+static bool cx231xx_fm_is_stereo(struct cx231xx *dev)
+{
+	bool accepted, stereo;
+
+	if (dev->active_mode != V4L2_TUNER_RADIO || !dev->radio_configured)
+		return false;
+	if (dev->model == CX231XX_BOARD_AVERMEDIA_H830 && fm_audio)
+		return dev->fm_stereo;
+	return cx231xx_fm_read_stereo(dev, &accepted, &stereo) >= 0 &&
+	       accepted && stereo;
 }
 
 int cx231xx_s_frequency(struct file *file, void *priv,
@@ -1140,6 +1451,22 @@ int cx231xx_s_frequency(struct file *file, void *priv,
 	if (0 != f->tuner)
 		return -EINVAL;
 
+	if (dev->model == CX231XX_BOARD_AVERMEDIA_H830 &&
+	    f->type == V4L2_TUNER_ANALOG_TV)
+		new_freq.frequency = clamp(f->frequency, H830_TV_MIN_FREQ,
+					   H830_TV_MAX_FREQ);
+
+	/*
+	 * Has to come before cx231xx_tuner_pre_channel_change(), which touches
+	 * the DIF.
+	 */
+	if (video_devdata(file)->vfl_type == VFL_TYPE_RADIO)
+		rc = cx231xx_prepare_radio(dev, file);
+	else
+		rc = cx231xx_prepare_tv(dev, file);
+	if (rc)
+		return rc;
+
 	/* set pre channel change settings in DIF first */
 	rc = cx231xx_tuner_pre_channel_change(dev);
 
@@ -1155,7 +1482,14 @@ int cx231xx_s_frequency(struct file *file, void *priv,
 		need_if_freq = 1;
 		break;
 	default:
-		call_all(dev, tuner, s_frequency, f);
+		/* cx25840 would select the wrong FM mode, see
+		 * cx231xx_fm_audio_setup[].
+		 */
+		if (dev->model == CX231XX_BOARD_AVERMEDIA_H830 &&
+		    dev->active_mode == V4L2_TUNER_RADIO)
+			tuner_call(dev, tuner, s_frequency, &new_freq);
+		else
+			call_all(dev, tuner, s_frequency, &new_freq);
 		call_all(dev, tuner, g_frequency, &new_freq);
 		dev->ctl_freq = new_freq.frequency;
 		break;
@@ -1165,6 +1499,24 @@ int cx231xx_s_frequency(struct file *file, void *priv,
 
 	/* set post channel change settings in DIF first */
 	rc = cx231xx_tuner_post_channel_change(dev);
+
+	if (dev->active_mode == V4L2_TUNER_RADIO) {
+		int ret;
+
+		/* FM selects a fixed DIF table. Match the H830 tuner map
+		 * even though only the TV path computes a PLL from the IF.
+		 */
+		ret = cx231xx_set_Colibri_For_LowIF(dev,
+			dev->model == CX231XX_BOARD_AVERMEDIA_H830 ?
+			6600000 : 1250000, 0, TUNER_MODE_FM_RADIO);
+		if (ret < 0)
+			return ret;
+		update_HH_register_after_set_DIF(dev);
+
+		dev_dbg(dev->dev, "Set New FM FREQUENCY to %d\n", f->frequency);
+		cx231xx_fm_tuned(dev);
+		return rc;
+	}
 
 	if (need_if_freq || dev->tuner_type == TUNER_NXP_TDA18271) {
 		if (dev->norm & (V4L2_STD_MN | V4L2_STD_NTSC_443))
@@ -1475,14 +1827,38 @@ static int radio_g_tuner(struct file *file, void *priv, struct v4l2_tuner *t)
 
 	call_all(dev, tuner, g_tuner, t);
 
+	/*
+	 * Always radio, whatever the hardware is set to right now.
+	 * cx25840_g_tuner() would report TV capabilities after a TV session.
+	 */
+	t->type = V4L2_TUNER_RADIO;
+	t->capability &= ~(V4L2_TUNER_CAP_NORM | V4L2_TUNER_CAP_LANG1 |
+			   V4L2_TUNER_CAP_LANG2 | V4L2_TUNER_CAP_SAP);
+	t->capability |= V4L2_TUNER_CAP_LOW | V4L2_TUNER_CAP_STEREO;
+	t->rxsubchans = cx231xx_fm_is_stereo(dev) ? V4L2_TUNER_SUB_STEREO :
+						    V4L2_TUNER_SUB_MONO;
+	t->audmode = V4L2_TUNER_MODE_STEREO;
+
+	/*
+	 * In units of 62.5 Hz. 65 MHz is what cx25840 advertises, not a
+	 * measured limit.
+	 */
+	t->rangelow = 65000000 / 625 * 10;
+	t->rangehigh = 108000000 / 625 * 10;
+
 	return 0;
 }
 static int radio_s_tuner(struct file *file, void *priv, const struct v4l2_tuner *t)
 {
 	struct cx231xx *dev = video_drvdata(file);
+	int ret;
 
 	if (t->index)
 		return -EINVAL;
+
+	ret = cx231xx_prepare_radio(dev, file);
+	if (ret)
+		return ret;
 
 	call_all(dev, tuner, s_tuner, t);
 
@@ -1495,134 +1871,121 @@ static int radio_s_tuner(struct file *file, void *priv, const struct v4l2_tuner 
  */
 static int cx231xx_v4l2_open(struct file *filp)
 {
-	struct video_device *vdev = video_devdata(filp);
 	struct cx231xx *dev = video_drvdata(filp);
 	int ret;
 
 	if (mutex_lock_interruptible(&dev->lock))
 		return -ERESTARTSYS;
 
-	ret = v4l2_fh_open(filp);
+	if (dev->state & DEV_DISCONNECTED) {
+		mutex_unlock(&dev->lock);
+		return -ENODEV;
+	}
+
+	if (dev->model == CX231XX_BOARD_AVERMEDIA_H830) {
+		struct cx231xx_fh *fh = kzalloc(sizeof(*fh), GFP_KERNEL);
+
+		if (!fh) {
+			mutex_unlock(&dev->lock);
+			return -ENOMEM;
+		}
+		filp->private_data = &fh->fh;
+		v4l2_fh_init(&fh->fh, video_devdata(filp));
+		v4l2_fh_add(&fh->fh);
+		ret = 0;
+	} else {
+		ret = v4l2_fh_open(filp);
+	}
 	if (ret) {
 		mutex_unlock(&dev->lock);
 		return ret;
 	}
 
-	if (dev->users++ == 0) {
-		/* Power up in Analog TV mode */
-		if (dev->board.external_av)
-			cx231xx_set_power_mode(dev,
-				 POLARIS_AVMODE_ENXTERNAL_AV);
-		else
-			cx231xx_set_power_mode(dev, POLARIS_AVMODE_ANALOGT_TV);
+	/* Touches no hardware, see cx231xx_prepare_analog(). */
+	dev->users++;
 
-		/* set video alternate setting */
-		cx231xx_set_video_alternate(dev);
-
-		/* Needed, since GPIO might have disabled power of
-		   some i2c device */
-		cx231xx_config_i2c(dev);
-
-		/* device needs to be initialized before isoc transfer */
-		dev->video_input = dev->video_input > 2 ? 2 : dev->video_input;
-	}
-
-	if (vdev->vfl_type == VFL_TYPE_RADIO) {
-		cx231xx_videodbg("video_open: setting radio device\n");
-
-		/* cx231xx_start_radio(dev); */
-
-		call_all(dev, tuner, s_radio);
-	}
-	if (vdev->vfl_type == VFL_TYPE_VBI) {
-		/* Set the required alternate setting  VBI interface works in
-		   Bulk mode only */
-		cx231xx_set_alt_setting(dev, INDEX_VANC, 0);
-	}
 	mutex_unlock(&dev->lock);
 	return 0;
 }
 
-/*
- * cx231xx_realease_resources()
- * unregisters the v4l2,i2c and usb devices
- * called when the device gets disconnected or at module unload
-*/
-void cx231xx_release_analog_resources(struct cx231xx *dev)
+static void cx231xx_unregister_node(struct video_device *vdev)
 {
+	struct v4l2_fh *fh;
 
-	/*FIXME: I2C IR should be disconnected */
+	if (!video_is_registered(vdev))
+		return;
 
-	if (video_is_registered(&dev->radio_dev))
-		video_unregister_device(&dev->radio_dev);
-	if (video_is_registered(&dev->vbi_dev)) {
-		dev_info(dev->dev, "V4L2 device %s deregistered\n",
-			video_device_node_name(&dev->vbi_dev));
-		video_unregister_device(&dev->vbi_dev);
-	}
-	if (video_is_registered(&dev->vdev)) {
-		dev_info(dev->dev, "V4L2 device %s deregistered\n",
-			video_device_node_name(&dev->vdev));
-
-		if (dev->board.has_417)
-			cx231xx_417_unregister(dev);
-
-		video_unregister_device(&dev->vdev);
-	}
-	v4l2_ctrl_handler_free(&dev->ctrl_handler);
-	v4l2_ctrl_handler_free(&dev->radio_ctrl_handler);
+	/* All three nodes serialize open and release with dev->lock.
+	 * Remove event subscriptions while subdevice controls still exist.
+	 */
+	list_for_each_entry(fh, &vdev->fh_list, list)
+		v4l2_event_unsubscribe_all(fh);
+	if (vdev->queue)
+		vb2_queue_error(vdev->queue);
+	video_unregister_device(vdev);
 }
 
-/*
- * cx231xx_close()
- * stops streaming and deallocates all resources allocated by the v4l2
- * calls and ioctls
- */
-static int cx231xx_close(struct file *filp)
+void cx231xx_release_analog_resources(struct cx231xx *dev)
 {
-	struct cx231xx *dev = video_drvdata(filp);
-	struct video_device *vdev = video_devdata(filp);
+	lockdep_assert_held(&dev->lock);
+	cx231xx_unregister_node(&dev->radio_dev);
+	cx231xx_unregister_node(&dev->vbi_dev);
+	cx231xx_unregister_node(&dev->vdev);
+	if (dev->board.has_417)
+		cx231xx_417_unregister(dev);
 
-	_vb2_fop_release(filp, NULL);
-
-	if (--dev->users == 0) {
-		/* Save some power by putting tuner to sleep */
-		call_all(dev, tuner, standby);
-
-		/* do this before setting alternate! */
+	/* DVB owns the shared video URB array in digital mode. */
+	if (dev->analog_configured && !dev->mode_tv) {
 		if (dev->USE_ISO)
 			cx231xx_uninit_isoc(dev);
 		else
 			cx231xx_uninit_bulk(dev);
-		cx231xx_set_mode(dev, CX231XX_SUSPEND);
 	}
-
-	/*
-	 * To workaround error number=-71 on EP0 for VideoGrabber,
-	 *	 need exclude following.
-	 * FIXME: It is probably safe to remove most of these, as we're
-	 * now avoiding the alternate setting for INDEX_VANC
-	 */
-	if (!dev->board.no_alt_vanc && vdev->vfl_type == VFL_TYPE_VBI) {
-		/* do this before setting alternate! */
+	if (dev->vbi_mode.bulk_ctl.num_bufs)
 		cx231xx_uninit_vbi_isoc(dev);
 
-		/* set alternate 0 */
-		if (!dev->vbi_or_sliced_cc_mode)
-			cx231xx_set_alt_setting(dev, INDEX_VANC, 0);
-		else
-			cx231xx_set_alt_setting(dev, INDEX_HANC, 0);
+	v4l2_ctrl_handler_free(&dev->ctrl_handler);
+	v4l2_ctrl_handler_free(&dev->radio_ctrl_handler);
+}
 
-		wake_up_interruptible_nr(&dev->open, 1);
-		return 0;
-	}
+void cx231xx_release_analog_mode(struct cx231xx *dev)
+{
+	lockdep_assert_held(&dev->lock);
+	if (!dev->analog_configured || dev->analog_users || dev->adev.users)
+		return;
+	if (dev->model != CX231XX_BOARD_AVERMEDIA_H830 && dev->users)
+		return;
 
-	if (dev->users == 0) {
-		/* set alternate 0 */
+	if (!(dev->state & DEV_DISCONNECTED)) {
+		call_all(dev, tuner, standby);
+		cx231xx_set_mode(dev, CX231XX_SUSPEND);
 		cx231xx_set_alt_setting(dev, INDEX_VIDEO, 0);
 	}
+	dev->analog_configured = false;
+	dev->radio_configured = false;
+	cx231xx_mode_release(dev, dev->mode_held);
+}
+EXPORT_SYMBOL_GPL(cx231xx_release_analog_mode);
 
-	wake_up_interruptible(&dev->open);
+static int cx231xx_close(struct file *filp)
+{
+	struct cx231xx *dev = video_drvdata(filp);
+	struct video_device *vdev = video_devdata(filp);
+	struct cx231xx_fh *fh = filp->private_data;
+	bool configured = dev->model == CX231XX_BOARD_AVERMEDIA_H830 &&
+			  fh->configured;
+
+	/* Radio has no vb2 queue. Both helpers free the file handle. */
+	if (vdev->queue)
+		_vb2_fop_release(filp, NULL);
+	else
+		v4l2_fh_release(filp);
+
+	if (configured)
+		dev->analog_users--;
+	dev->users--;
+	cx231xx_release_analog_mode(dev);
+	wake_up_interruptible_all(&dev->open);
 	return 0;
 }
 

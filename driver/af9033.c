@@ -4,9 +4,13 @@
  *
  * Copyright (C) 2009 Antti Palosaari <crope@iki.fi>
  * Copyright (C) 2012 Antti Palosaari <crope@iki.fi>
+ * Modified 2026 for the AVerMedia H830
  */
 
 #include "af9033_priv.h"
+
+/* Never a result: the measuring window is 10000 packets */
+#define AF9033_NO_WINDOW 0xffff
 
 struct af9033_dev {
 	struct i2c_client *client;
@@ -26,6 +30,10 @@ struct af9033_dev {
 	u64 post_bit_count;
 	u64 error_block_count;
 	u64 total_block_count;
+	/* Set once the statistics have held a finished measurement. */
+	bool stats_valid;
+	bool stats_armed;
+	bool unreliable_stats;
 };
 
 /* Write reg val table using reg addr auto increment */
@@ -216,6 +224,10 @@ static int af9033_init(struct dvb_frontend *fe)
 		len = ARRAY_SIZE(tuner_init_tda18218);
 		init = tuner_init_tda18218;
 		break;
+	case AF9033_TUNER_TDA18271:
+		len = ARRAY_SIZE(tuner_init_tda18271);
+		init = tuner_init_tda18271;
+		break;
 	case AF9033_TUNER_FC2580:
 		len = ARRAY_SIZE(tuner_init_fc2580);
 		init = tuner_init_fc2580;
@@ -281,6 +293,9 @@ static int af9033_init(struct dvb_frontend *fe)
 	}
 
 	dev->bandwidth_hz = 0; /* Force to program all parameters */
+	dev->unreliable_stats = dev->cfg.tuner == AF9033_TUNER_TDA18271 &&
+				dev->cfg.unreliable_stats;
+	dev->stats_valid = !dev->unreliable_stats;
 	/* Init stats here in order signal app which stats are supported */
 	c->strength.len = 1;
 	c->strength.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
@@ -382,34 +397,35 @@ static int af9033_set_frontend(struct dvb_frontend *fe)
 		goto err;
 	}
 
-	/* Program tuner */
-	if (fe->ops.tuner_ops.set_params)
-		fe->ops.tuner_ops.set_params(fe);
+	for (i = 0; i < ARRAY_SIZE(coeff_lut); i++)
+		if (coeff_lut[i].clock == dev->cfg.clock &&
+		    coeff_lut[i].bandwidth_hz == c->bandwidth_hz)
+			break;
+	if (i == ARRAY_SIZE(coeff_lut))
+		return -EINVAL;
 
-	/* Coefficients */
-	if (c->bandwidth_hz != dev->bandwidth_hz) {
-		for (i = 0; i < ARRAY_SIZE(coeff_lut); i++) {
-			if (coeff_lut[i].clock == dev->cfg.clock &&
-			    coeff_lut[i].bandwidth_hz == c->bandwidth_hz) {
-				break;
-			}
-		}
-		if (i == ARRAY_SIZE(coeff_lut)) {
-			dev_err(&client->dev,
-				"Couldn't find config for clock %u\n",
-				dev->cfg.clock);
-			ret = -EINVAL;
+	if (fe->ops.tuner_ops.set_params) {
+		ret = fe->ops.tuner_ops.set_params(fe);
+		if (ret) {
+			dev_warn(&client->dev, "tuner set_params failed: %d\n", ret);
 			goto err;
 		}
+	}
 
+	if (c->bandwidth_hz != dev->bandwidth_hz) {
+		if_frequency = 0;
+		if (fe->ops.tuner_ops.get_if_frequency) {
+			ret = fe->ops.tuner_ops.get_if_frequency(fe, &if_frequency);
+			if (ret)
+				goto err;
+		}
+
+		dev->bandwidth_hz = 0;
 		ret = regmap_bulk_write(dev->regmap, 0x800001, coeff_lut[i].val,
 					sizeof(coeff_lut[i].val));
 		if (ret)
 			goto err;
-	}
 
-	/* IF frequency control */
-	if (c->bandwidth_hz != dev->bandwidth_hz) {
 		for (i = 0; i < ARRAY_SIZE(clock_adc_lut); i++) {
 			if (clock_adc_lut[i].clock == dev->cfg.clock)
 				break;
@@ -425,12 +441,6 @@ static int af9033_set_frontend(struct dvb_frontend *fe)
 
 		if (dev->cfg.adc_multiplier == AF9033_ADC_MULTIPLIER_2X)
 			adc_freq = 2 * adc_freq;
-
-		/* Get used IF frequency */
-		if (fe->ops.tuner_ops.get_if_frequency)
-			fe->ops.tuner_ops.get_if_frequency(fe, &if_frequency);
-		else
-			if_frequency = 0;
 
 		utmp = DIV_ROUND_CLOSEST_ULL((u64)if_frequency * 0x800000,
 					     adc_freq);
@@ -473,6 +483,8 @@ static int af9033_set_frontend(struct dvb_frontend *fe)
 	if (ret)
 		goto err;
 	/* Reset FSM */
+	dev->stats_armed = false;
+	dev->stats_valid = !dev->unreliable_stats;
 	ret = regmap_write(dev->regmap, 0x800000, 0x00);
 	if (ret)
 		goto err;
@@ -668,9 +680,15 @@ static int af9033_read_status(struct dvb_frontend *fe, enum fe_status *status)
 			tmp = (utmp - 100) * 1000;
 		}
 
-		c->strength.len = 1;
-		c->strength.stat[0].scale = FE_SCALE_DECIBEL;
-		c->strength.stat[0].svalue = tmp;
+		/* Zero means not measured yet. */
+		if (dev->unreliable_stats && !utmp) {
+			c->strength.len = 1;
+			c->strength.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
+		} else {
+			c->strength.len = 1;
+			c->strength.stat[0].scale = FE_SCALE_DECIBEL;
+			c->strength.stat[0].svalue = tmp;
+		}
 	} else {
 		c->strength.len = 1;
 		c->strength.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
@@ -684,6 +702,12 @@ static int af9033_read_status(struct dvb_frontend *fe, enum fe_status *status)
 			goto err;
 
 		utmp1 = buf[2] << 16 | buf[1] << 8 | buf[0] << 0;
+
+		if (dev->unreliable_stats && !utmp1) {
+			c->cnr.len = 1;
+			c->cnr.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
+			goto cnr_done;
+		}
 
 		/* Read superframe number */
 		ret = regmap_read(dev->regmap, 0x80f78b, &utmp);
@@ -714,6 +738,15 @@ static int af9033_read_status(struct dvb_frontend *fe, enum fe_status *status)
 		default:
 			utmp1 *= 0;
 			break;
+		}
+
+		/*
+		 * Below every range used here: not measured yet. Clamping it
+		 * would report 0 dB on a good signal just after a tune.
+		 */
+		if (dev->unreliable_stats && utmp1 < 193246U) {
+			c->cnr.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
+			goto cnr_done;
 		}
 
 		/* Read current modulation */
@@ -764,6 +797,8 @@ static int af9033_read_status(struct dvb_frontend *fe, enum fe_status *status)
 
 		c->cnr.stat[0].scale = FE_SCALE_DECIBEL;
 		c->cnr.stat[0].svalue = utmp1;
+cnr_done:
+		;
 	} else {
 		c->cnr.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
 	}
@@ -787,6 +822,43 @@ static int af9033_read_status(struct dvb_frontend *fe, enum fe_status *status)
 		abort_packet_count = (buf[1] << 8) | (buf[0] << 0);
 		rsd_bit_err_count = (buf[4] << 16) | (buf[3] << 8) | buf[2];
 		rsd_packet_count = (buf[6] << 8) | (buf[5] << 0);
+
+		/*
+		 * A window without errors reads the same as one that never ran.
+		 * So write an impossible packet count after each read: once the
+		 * firmware has replaced it, a window has really finished. The
+		 * first read after a tune only arms this.
+		 */
+		if (dev->unreliable_stats) {
+			bool fresh = dev->stats_armed &&
+				     rsd_packet_count != AF9033_NO_WINDOW;
+
+			if (fresh || !dev->stats_armed) {
+				buf[0] = AF9033_NO_WINDOW & 0xff;
+				buf[1] = AF9033_NO_WINDOW >> 8;
+				ret = regmap_bulk_write(dev->regmap, 0x800037,
+							buf, 2);
+				if (ret)
+					goto err;
+				dev->stats_armed = true;
+			}
+			if (fresh)
+				dev->stats_valid = true;
+			else if (dev->stats_valid)
+				return 0;	/* keep the last totals */
+		}
+
+		if (!dev->stats_valid) {
+			c->block_count.len = 1;
+			c->block_count.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
+			c->block_error.len = 1;
+			c->block_error.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
+			c->post_bit_count.len = 1;
+			c->post_bit_count.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
+			c->post_bit_error.len = 1;
+			c->post_bit_error.stat[0].scale = FE_SCALE_NOT_AVAILABLE;
+			return 0;
+		}
 
 		dev->error_block_count += abort_packet_count;
 		dev->total_block_count += rsd_packet_count;
@@ -820,7 +892,7 @@ static int af9033_read_snr(struct dvb_frontend *fe, u16 *snr)
 {
 	struct af9033_dev *dev = fe->demodulator_priv;
 	struct i2c_client *client = dev->client;
-	struct dtv_frontend_properties *c = &dev->fe.dtv_property_cache;
+	struct dtv_frontend_properties *c = &fe->dtv_property_cache;
 	int ret;
 	unsigned int utmp;
 
@@ -871,7 +943,7 @@ static int af9033_read_signal_strength(struct dvb_frontend *fe, u16 *strength)
 {
 	struct af9033_dev *dev = fe->demodulator_priv;
 	struct i2c_client *client = dev->client;
-	struct dtv_frontend_properties *c = &dev->fe.dtv_property_cache;
+	struct dtv_frontend_properties *c = &fe->dtv_property_cache;
 	int ret, tmp, power_real;
 	unsigned int utmp;
 	u8 gain_offset, buf[7];
@@ -1053,7 +1125,7 @@ static int af9033_probe(struct i2c_client *client)
 {
 	struct af9033_config *cfg = client->dev.platform_data;
 	struct af9033_dev *dev;
-	int ret;
+	int ret, i;
 	u8 buf[8];
 	u32 reg;
 	static const struct regmap_config regmap_config = {
@@ -1084,10 +1156,13 @@ static int af9033_probe(struct i2c_client *client)
 		break;
 	}
 
-	if (dev->cfg.clock != 12000000) {
+	for (i = 0; i < ARRAY_SIZE(clock_adc_lut); i++) {
+		if (clock_adc_lut[i].clock == dev->cfg.clock)
+			break;
+	}
+	if (i == ARRAY_SIZE(clock_adc_lut)) {
 		ret = -ENODEV;
-		dev_err(&client->dev,
-			"Unsupported clock %u Hz. Only 12000000 Hz is supported currently\n",
+		dev_err(&client->dev, "Unsupported clock %u Hz\n",
 			dev->cfg.clock);
 		goto err_kfree;
 	}
@@ -1119,9 +1194,13 @@ static int af9033_probe(struct i2c_client *client)
 	ret = regmap_bulk_read(dev->regmap, reg, &buf[0], 4);
 	if (ret)
 		goto err_regmap_exit;
+	/*
+	 * The H830 NAKs this register on its ITE command bus. It is only for the
+	 * log, so show zeros.
+	 */
 	ret = regmap_bulk_read(dev->regmap, 0x804191, &buf[4], 4);
 	if (ret)
-		goto err_regmap_exit;
+		memset(&buf[4], 0, 4);
 
 	dev_info(&client->dev,
 		 "firmware version: LINK %d.%d.%d.%d - OFDM %d.%d.%d.%d\n",

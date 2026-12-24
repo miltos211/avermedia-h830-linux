@@ -5,10 +5,12 @@
 
    Copyright (C) 2008 <srinivasa.deevi at conexant dot com>
 				Based on em28xx driver
+   Modified 2026 for the AVerMedia H830
 
  */
 
 #include "cx231xx.h"
+#include "cx231xx-dvb.h"
 #include <linux/init.h>
 #include <linux/list.h>
 #include <linux/module.h>
@@ -50,33 +52,116 @@ MODULE_PARM_DESC(alt, "alternate setting to use for video endpoint");
 LIST_HEAD(cx231xx_devlist);
 static DEFINE_MUTEX(cx231xx_devlist_mutex);
 
-/*
- * cx231xx_realease_resources()
- * unregisters the v4l2,i2c and usb devices
- * called when the device gets disconnected or at module unload
-*/
-void cx231xx_remove_from_devlist(struct cx231xx *dev)
+static void cx231xx_dvb_free(struct kref *ref)
 {
-	if (dev == NULL)
-		return;
-	if (dev->udev == NULL)
-		return;
+	struct cx231xx_dvb *dvb = container_of(ref, struct cx231xx_dvb, ref);
 
-	if (atomic_read(&dev->devlist_count) > 0) {
-		mutex_lock(&cx231xx_devlist_mutex);
-		list_del(&dev->devlist);
-		atomic_dec(&dev->devlist_count);
-		mutex_unlock(&cx231xx_devlist_mutex);
+	kfree(dvb);
+}
+
+void cx231xx_dvb_put(struct cx231xx_dvb *dvb)
+{
+	kref_put(&dvb->ref, cx231xx_dvb_free);
+}
+EXPORT_SYMBOL_GPL(cx231xx_dvb_put);
+
+static void cx231xx_release_frontend(struct dvb_frontend *fe)
+{
+	struct cx231xx_dvb *dvb = container_of(fe, struct cx231xx_dvb, h830_fe);
+
+	put_device(dvb->adapter.device);
+	cx231xx_dvb_put(dvb);
+}
+
+void cx231xx_hold_frontend(struct cx231xx_dvb *dvb)
+{
+	/*
+	 * dvb_frontend_invoke_release() drops a reference on the module that
+	 * holds ->release. Keep it in the bridge, so that cx231xx-dvb can still
+	 * be unloaded.
+	 */
+#ifdef CONFIG_MEDIA_ATTACH
+	__module_get(THIS_MODULE);
+#endif
+	get_device(dvb->adapter.device);
+	kref_get(&dvb->ref);
+	dvb->h830_fe.ops.release = cx231xx_release_frontend;
+}
+EXPORT_SYMBOL_GPL(cx231xx_hold_frontend);
+
+const char *cx231xx_mode_name(enum h830_mode mode)
+{
+	switch (mode) {
+	case H830_MODE_IDLE:		return "idle";
+	case H830_MODE_DVB:		return "DVB-T";
+	case H830_MODE_ANALOG_TV:	return "analog TV";
+	case H830_MODE_FM:		return "FM radio";
+	case H830_MODE_COMPOSITE:	return "composite";
+	case H830_MODE_SVIDEO:		return "S-Video";
 	}
-};
+	return "unknown";
+}
+EXPORT_SYMBOL_GPL(cx231xx_mode_name);
 
-void cx231xx_add_into_devlist(struct cx231xx *dev)
+/*
+ * V4L2, DVB and ALSA share one tuner. Without this, tuning FM silently retunes
+ * a running DVB recording. Counts active operations, not open nodes.
+ */
+int cx231xx_mode_acquire(struct cx231xx *dev, enum h830_mode mode)
 {
-	mutex_lock(&cx231xx_devlist_mutex);
-	list_add_tail(&dev->devlist, &cx231xx_devlist);
-	atomic_inc(&dev->devlist_count);
-	mutex_unlock(&cx231xx_devlist_mutex);
-};
+	int ret = 0;
+
+	if (mode == H830_MODE_IDLE)
+		return -EINVAL;
+
+	mutex_lock(&dev->mode_lock);
+
+	if (mode == H830_MODE_DVB && dev->adev.users) {
+		ret = -EBUSY;
+	} else if (dev->mode_users == 0) {
+		dev->mode_active = mode;
+		dev->mode_users = 1;
+	} else if (dev->mode_active == mode) {
+		dev->mode_users++;
+	} else {
+		dev_dbg(dev->dev,
+			"mode: refusing %s, %s is active with %u user(s)\n",
+			cx231xx_mode_name(mode),
+			cx231xx_mode_name(dev->mode_active),
+			dev->mode_users);
+		ret = -EBUSY;
+	}
+
+	mutex_unlock(&dev->mode_lock);
+
+	/* Let a tuner access of a closing frontend finish first. */
+	if (!ret && mode != H830_MODE_DVB) {
+		mutex_lock(&dev->tuner_lock);
+		mutex_unlock(&dev->tuner_lock);
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(cx231xx_mode_acquire);
+
+void cx231xx_mode_release(struct cx231xx *dev, enum h830_mode mode)
+{
+	mutex_lock(&dev->mode_lock);
+
+	if (dev->mode_users == 0 || dev->mode_active != mode) {
+		dev_warn(dev->dev,
+			 "mode: stray release of %s (active %s, %u user(s))\n",
+			 cx231xx_mode_name(mode),
+			 cx231xx_mode_name(dev->mode_active), dev->mode_users);
+		mutex_unlock(&dev->mode_lock);
+		return;
+	}
+
+	if (--dev->mode_users == 0)
+		dev->mode_active = H830_MODE_IDLE;
+
+	mutex_unlock(&dev->mode_lock);
+}
+EXPORT_SYMBOL_GPL(cx231xx_mode_release);
 
 static LIST_HEAD(cx231xx_extension_devlist);
 
@@ -87,8 +172,8 @@ int cx231xx_register_extension(struct cx231xx_ops *ops)
 	mutex_lock(&cx231xx_devlist_mutex);
 	list_add_tail(&ops->next, &cx231xx_extension_devlist);
 	list_for_each_entry(dev, &cx231xx_devlist, devlist) {
-		ops->init(dev);
-		dev_info(dev->dev, "%s initialized\n", ops->name);
+		if (!ops->init(dev))
+			dev_info(dev->dev, "%s initialized\n", ops->name);
 	}
 	mutex_unlock(&cx231xx_devlist_mutex);
 	return 0;
@@ -115,6 +200,8 @@ void cx231xx_init_extension(struct cx231xx *dev)
 	struct cx231xx_ops *ops = NULL;
 
 	mutex_lock(&cx231xx_devlist_mutex);
+	/* Publish and initialize under one lock to avoid a double probe. */
+	list_add_tail(&dev->devlist, &cx231xx_devlist);
 	list_for_each_entry(ops, &cx231xx_extension_devlist, next) {
 		if (ops->init)
 			ops->init(dev);
@@ -127,6 +214,7 @@ void cx231xx_close_extension(struct cx231xx *dev)
 	struct cx231xx_ops *ops = NULL;
 
 	mutex_lock(&cx231xx_devlist_mutex);
+	list_del_init(&dev->devlist);
 	list_for_each_entry(ops, &cx231xx_extension_devlist, next) {
 		if (ops->fini)
 			ops->fini(dev);
@@ -313,6 +401,7 @@ int cx231xx_read_ctrl_reg(struct cx231xx *dev, u8 req, u16 reg,
 			      val, reg, buf, len, HZ);
 	return ret;
 }
+EXPORT_SYMBOL_GPL(cx231xx_read_ctrl_reg);
 
 int cx231xx_send_vendor_cmd(struct cx231xx *dev,
 				struct VENDOR_REQUEST_IN *ven_req)
@@ -351,8 +440,7 @@ int cx231xx_send_vendor_cmd(struct cx231xx *dev,
 
 		unsend_size = ven_req->wLength;
 
-		/* the first package */
-		ven_req->wValue = ven_req->wValue & 0xFFFB;
+		/* the first package, the only one that sends the sub address */
 		ven_req->wValue = (ven_req->wValue & 0xFFBD) | 0x2;
 		ret = __usb_control_msg(dev, pipe, ven_req->bRequest,
 			ven_req->direction | USB_TYPE_VENDOR | USB_RECIP_DEVICE,
@@ -361,6 +449,7 @@ int cx231xx_send_vendor_cmd(struct cx231xx *dev,
 		unsend_size = unsend_size - 4;
 
 		/* the middle package */
+		ven_req->wValue &= ~0x000c;
 		ven_req->wValue = (ven_req->wValue & 0xFFBD) | 0x42;
 		while (unsend_size - 4 > 0) {
 			pdata = pdata + 4;
@@ -446,6 +535,7 @@ int cx231xx_write_ctrl_reg(struct cx231xx *dev, u8 req, u16 reg, char *buf,
 
 	return ret;
 }
+EXPORT_SYMBOL_GPL(cx231xx_write_ctrl_reg);
 
 /****************************************************************
 *           USB Alternate Setting functions                     *
@@ -488,13 +578,19 @@ int cx231xx_set_video_alternate(struct cx231xx *dev)
 	    dev->current_pcb_config.hs_config_info[0].interface_info.
 	    video_index + 1;
 
+	/* Probe sets alt 0 before the endpoint table exists. Refresh the
+	 * packet size even when the first bulk stream also chooses alt 0.
+	 */
+	if (dev->video_mode.alt_max_pkt_size) {
+		if (dev->video_mode.alt >= dev->video_mode.num_alt)
+			return -EINVAL;
+		dev->video_mode.max_pkt_size =
+			dev->video_mode.alt_max_pkt_size[dev->video_mode.alt];
+	}
 	if (dev->video_mode.alt != prev_alt) {
 		cx231xx_coredbg("minimum isoc packet size: %u (alt=%d)\n",
 				min_pkt_size, dev->video_mode.alt);
 
-		if (dev->video_mode.alt_max_pkt_size != NULL)
-			dev->video_mode.max_pkt_size =
-			dev->video_mode.alt_max_pkt_size[dev->video_mode.alt];
 		cx231xx_coredbg("setting alternate %d with wMaxPacketSize=%u\n",
 				dev->video_mode.alt,
 				dev->video_mode.max_pkt_size);
@@ -522,6 +618,8 @@ int cx231xx_set_alt_setting(struct cx231xx *dev, u8 index, u8 alt)
 		usb_interface_index =
 		    dev->current_pcb_config.hs_config_info[0].interface_info.
 		    ts1_index + 1;
+		if (dev->ts1_mode.alt_max_pkt_size && alt >= dev->ts1_mode.num_alt)
+			return -EINVAL;
 		dev->ts1_mode.alt = alt;
 		if (dev->ts1_mode.alt_max_pkt_size != NULL)
 			max_pkt_size = dev->ts1_mode.max_pkt_size =
@@ -536,6 +634,8 @@ int cx231xx_set_alt_setting(struct cx231xx *dev, u8 index, u8 alt)
 		usb_interface_index =
 		    dev->current_pcb_config.hs_config_info[0].interface_info.
 		    audio_index + 1;
+		if (dev->adev.alt_max_pkt_size && alt >= dev->adev.num_alt)
+			return -EINVAL;
 		dev->adev.alt = alt;
 		if (dev->adev.alt_max_pkt_size != NULL)
 			max_pkt_size = dev->adev.max_pkt_size =
@@ -545,6 +645,8 @@ int cx231xx_set_alt_setting(struct cx231xx *dev, u8 index, u8 alt)
 		usb_interface_index =
 		    dev->current_pcb_config.hs_config_info[0].interface_info.
 		    video_index + 1;
+		if (dev->video_mode.alt_max_pkt_size && alt >= dev->video_mode.num_alt)
+			return -EINVAL;
 		dev->video_mode.alt = alt;
 		if (dev->video_mode.alt_max_pkt_size != NULL)
 			max_pkt_size = dev->video_mode.max_pkt_size =
@@ -557,6 +659,8 @@ int cx231xx_set_alt_setting(struct cx231xx *dev, u8 index, u8 alt)
 		usb_interface_index =
 		    dev->current_pcb_config.hs_config_info[0].interface_info.
 		    vanc_index + 1;
+		if (dev->vbi_mode.alt_max_pkt_size && alt >= dev->vbi_mode.num_alt)
+			return -EINVAL;
 		dev->vbi_mode.alt = alt;
 		if (dev->vbi_mode.alt_max_pkt_size != NULL)
 			max_pkt_size = dev->vbi_mode.max_pkt_size =
@@ -566,6 +670,8 @@ int cx231xx_set_alt_setting(struct cx231xx *dev, u8 index, u8 alt)
 		usb_interface_index =
 		    dev->current_pcb_config.hs_config_info[0].interface_info.
 		    hanc_index + 1;
+		if (dev->sliced_cc_mode.alt_max_pkt_size && alt >= dev->sliced_cc_mode.num_alt)
+			return -EINVAL;
 		dev->sliced_cc_mode.alt = alt;
 		if (dev->sliced_cc_mode.alt_max_pkt_size != NULL)
 			max_pkt_size = dev->sliced_cc_mode.max_pkt_size =
@@ -670,6 +776,24 @@ int is_fw_load(struct cx231xx *dev)
 }
 EXPORT_SYMBOL_GPL(is_fw_load);
 
+/*
+ * Both AGC pins are active low. Switched like the Windows driver does, only
+ * one on at a time.
+ */
+int cx231xx_h830_set_agc(struct cx231xx *dev, bool analog)
+{
+	int ret;
+
+	if (dev->model != CX231XX_BOARD_AVERMEDIA_H830)
+		return 0;
+
+	ret = cx231xx_set_gpio_value(dev, analog ? 28 : 20, 1);
+	if (ret < 0)
+		return ret;
+	ret = cx231xx_set_gpio_value(dev, analog ? 20 : 28, 0);
+	return ret < 0 ? ret : 0;
+}
+
 int cx231xx_set_mode(struct cx231xx *dev, enum cx231xx_mode set_mode)
 {
 	int errCode = 0;
@@ -707,6 +831,9 @@ int cx231xx_set_mode(struct cx231xx *dev, enum cx231xx_mode set_mode)
 			errCode = cx231xx_set_power_mode(dev,
 						POLARIS_AVMODE_DIGITAL);
 			break;
+		case CX231XX_BOARD_AVERMEDIA_H830:
+			errCode = cx231xx_h830_set_agc(dev, false);
+			break;
 		default:
 			break;
 		}
@@ -737,6 +864,8 @@ int cx231xx_set_mode(struct cx231xx *dev, enum cx231xx_mode set_mode)
 		dev_err(dev->dev, "Failed to set devmode to %s: error: %i",
 			dev->mode == CX231XX_DIGITAL_MODE ? "digital" : "analog",
 			errCode);
+		/* Do not skip AGC programming on the next acquisition. */
+		dev->mode = CX231XX_SUSPEND;
 		return errCode;
 	}
 
@@ -783,7 +912,7 @@ static void cx231xx_isoc_irq_callback(struct urb *urb)
 	    container_of(dma_q, struct cx231xx_video_mode, vidq);
 	struct cx231xx *dev = container_of(vmode, struct cx231xx, video_mode);
 	unsigned long flags;
-	int i;
+	int i, rc;
 
 	switch (urb->status) {
 	case 0:		/* success */
@@ -809,15 +938,168 @@ static void cx231xx_isoc_irq_callback(struct urb *urb)
 		urb->iso_frame_desc[i].actual_length = 0;
 	}
 
-	urb->status = usb_submit_urb(urb, GFP_ATOMIC);
-	if (urb->status) {
-		cx231xx_isocdbg("urb resubmit failed (error=%i)\n",
-				urb->status);
-	}
+	rc = usb_submit_urb(urb, GFP_ATOMIC);
+	if (rc)
+		cx231xx_isocdbg("urb resubmit failed (error=%i)\n", rc);
 }
 /*****************************************************************
 *                URB Streaming functions                         *
 ******************************************************************/
+
+/*
+ * The bridge buffers only about 1.5 ms of transport stream and halts the
+ * endpoint if no transfer is waiting for longer. This is routine in a virtual
+ * machine. Clear the halt: that costs a few packets, not the stream.
+ */
+#define CX231XX_TS_MAX_HALTS	20
+
+/*
+ * A loaded xHCI controller can lose the halt ("TRB DMA ptr not part of current
+ * TD"), and then no URB ever completes again. So also restart when the data
+ * stops. That can get lost too, so try a few times quickly, then slow down:
+ * there may just be no signal.
+ */
+#define CX231XX_TS_WATCH_MS	250U
+#define CX231XX_TS_IDLE_LOOKS	4
+#define CX231XX_TS_QUICK_RETRIES	4
+
+/*
+ * A transfer only completes when it is full. The slowest DVB-T modes send about
+ * 460 bytes per ms, so do not take a slow stream for a silent one.
+ */
+static unsigned long cx231xx_ts_watch_delay(struct cx231xx *dev)
+{
+	struct urb *urb = dev->video_mode.bulk_ctl.urb[0];
+
+	return msecs_to_jiffies(max(CX231XX_TS_WATCH_MS,
+				    urb->transfer_buffer_length / 400));
+}
+
+static bool cx231xx_ts_active(struct cx231xx *dev)
+{
+	return READ_ONCE(dev->ts_running) &&
+	       !(READ_ONCE(dev->state) & DEV_DISCONNECTED);
+}
+
+static void cx231xx_ts_halt_work(struct work_struct *work)
+{
+	struct cx231xx *dev = container_of(work, struct cx231xx, ts_halt_work);
+	struct cx231xx_bulk_ctl *ctl = &dev->video_mode.bulk_ctl;
+	bool silent;
+	int i, rc;
+
+	if (!cx231xx_ts_active(dev))
+		return;
+
+	spin_lock_irq(&dev->video_mode.slock);
+	silent = dev->ts_silent;
+	dev->ts_silent = false;
+	spin_unlock_irq(&dev->video_mode.slock);
+
+	for (i = 0; i < ctl->num_bufs; i++)
+		usb_kill_urb(ctl->urb[i]);
+
+	if (!cx231xx_ts_active(dev))
+		return;
+	/* Silence may just mean no signal, so it never uses up the limit. */
+	if (!silent &&
+	    atomic_inc_return(&dev->ts_halts) > CX231XX_TS_MAX_HALTS) {
+		dev_err(dev->dev, "TS endpoint keeps halting, giving up\n");
+		goto failed;
+	}
+
+	/*
+	 * After a lost event xhci_hcd and the controller disagree about the
+	 * position in the ring, and clearing the halt keeps the controller's
+	 * old one. Selecting the interface setting again gives a new ring.
+	 */
+	if (silent) {
+		rc = cx231xx_set_alt_setting(dev, INDEX_TS1, dev->ts1_mode.alt);
+		if (rc < 0) {
+			dev_err(dev->dev, "cannot reset TS interface: %d\n", rc);
+			goto failed;
+		}
+	}
+
+	rc = usb_clear_halt(dev->udev, ctl->urb[0]->pipe);
+	if (rc < 0) {
+		dev_err(dev->dev, "cannot clear TS endpoint halt: %d\n", rc);
+		goto failed;
+	}
+
+	/* A halt from here on needs another restart, even on the first URB. */
+	spin_lock_irq(&dev->video_mode.slock);
+	dev->ts_halted = false;
+	spin_unlock_irq(&dev->video_mode.slock);
+
+	for (i = 0; i < ctl->num_bufs; i++) {
+		if (!cx231xx_ts_active(dev))
+			return;
+		rc = usb_submit_urb(ctl->urb[i], GFP_KERNEL);
+		if (rc) {
+			dev_err(dev->dev, "TS restart failed: %d\n", rc);
+			while (i)
+				usb_kill_urb(ctl->urb[--i]);
+			goto failed;
+		}
+	}
+	dev_dbg(dev->dev, "TS endpoint %s, restarted\n",
+		silent ? "went silent" : "halted");
+	return;
+
+failed:
+	/* Do not take the DVB mutex here: stop_feed may be waiting for us. */
+	spin_lock_irq(&dev->video_mode.slock);
+	WRITE_ONCE(dev->ts_running, false);
+	spin_unlock_irq(&dev->video_mode.slock);
+	if (dev->model == CX231XX_BOARD_AVERMEDIA_H830 && dev->dvb &&
+	    !(READ_ONCE(dev->state) & DEV_DISCONNECTED))
+		cx231xx_signal_readers(&dev->dvb->dmxdev, -EIO);
+}
+
+static void cx231xx_ts_watch_work(struct work_struct *work)
+{
+	struct cx231xx *dev = container_of(to_delayed_work(work),
+					   struct cx231xx, ts_watch_work);
+
+	spin_lock_irq(&dev->video_mode.slock);
+	if (!cx231xx_ts_active(dev))
+		goto out;
+
+	if (dev->ts_halted) {
+		dev->ts_idle = 0;
+	} else if (dev->ts_data) {
+		dev->ts_data = false;
+		dev->ts_retries = 0;
+		dev->ts_idle = 0;
+	} else if (++dev->ts_idle >=
+		   (dev->ts_retries < CX231XX_TS_QUICK_RETRIES ?
+		    1 : CX231XX_TS_IDLE_LOOKS)) {
+		dev->ts_idle = 0;
+		dev->ts_retries++;
+		dev->ts_silent = true;
+		dev->ts_halted = true;
+		schedule_work(&dev->ts_halt_work);
+	}
+	schedule_delayed_work(&dev->ts_watch_work, cx231xx_ts_watch_delay(dev));
+out:
+	spin_unlock_irq(&dev->video_mode.slock);
+}
+
+void cx231xx_init_ts_recovery(struct cx231xx *dev)
+{
+	INIT_WORK(&dev->ts_halt_work, cx231xx_ts_halt_work);
+	INIT_DELAYED_WORK(&dev->ts_watch_work, cx231xx_ts_watch_work);
+}
+
+static void cx231xx_stop_ts_recovery(struct cx231xx *dev)
+{
+	spin_lock_irq(&dev->video_mode.slock);
+	WRITE_ONCE(dev->ts_running, false);
+	spin_unlock_irq(&dev->video_mode.slock);
+	cancel_delayed_work_sync(&dev->ts_watch_work);
+	cancel_work_sync(&dev->ts_halt_work);
+}
 
 /*
  * IRQ callback, called by URB callback
@@ -829,9 +1111,15 @@ static void cx231xx_bulk_irq_callback(struct urb *urb)
 	    container_of(dma_q, struct cx231xx_video_mode, vidq);
 	struct cx231xx *dev = container_of(vmode, struct cx231xx, video_mode);
 	unsigned long flags;
+	int rc;
 
 	switch (urb->status) {
 	case 0:		/* success */
+		if (urb->actual_length) {
+			atomic_set(&dev->ts_halts, 0);
+			WRITE_ONCE(dev->ts_data, true);
+		}
+		break;
 	case -ETIMEDOUT:	/* NAK */
 		break;
 	case -ECONNRESET:	/* kill */
@@ -840,6 +1128,11 @@ static void cx231xx_bulk_irq_callback(struct urb *urb)
 		return;
 	case -EPIPE:		/* stall */
 		cx231xx_isocdbg("urb completion error - device is stalled.\n");
+		spin_lock_irqsave(&dev->video_mode.slock, flags);
+		if (!dev->ts_halted && cx231xx_ts_active(dev))
+			schedule_work(&dev->ts_halt_work);
+		dev->ts_halted = true;
+		spin_unlock_irqrestore(&dev->video_mode.slock, flags);
 		return;
 	default:		/* error */
 		cx231xx_isocdbg("urb completion error %d.\n", urb->status);
@@ -851,12 +1144,9 @@ static void cx231xx_bulk_irq_callback(struct urb *urb)
 	dev->video_mode.bulk_ctl.bulk_copy(dev, urb);
 	spin_unlock_irqrestore(&dev->video_mode.slock, flags);
 
-	/* Reset urb buffers */
-	urb->status = usb_submit_urb(urb, GFP_ATOMIC);
-	if (urb->status) {
-		cx231xx_isocdbg("urb resubmit failed (error=%i)\n",
-				urb->status);
-	}
+	rc = usb_submit_urb(urb, GFP_ATOMIC);
+	if (rc)
+		cx231xx_isocdbg("urb resubmit failed (error=%i)\n", rc);
 }
 /*
  * Stop and Deallocate URBs
@@ -874,10 +1164,7 @@ void cx231xx_uninit_isoc(struct cx231xx *dev)
 	for (i = 0; i < dev->video_mode.isoc_ctl.num_bufs; i++) {
 		urb = dev->video_mode.isoc_ctl.urb[i];
 		if (urb) {
-			if (!irqs_disabled())
-				usb_kill_urb(urb);
-			else
-				usb_unlink_urb(urb);
+			usb_kill_urb(urb);
 
 			if (dev->video_mode.isoc_ctl.transfer_buffer[i]) {
 				usb_free_coherent(dev->udev,
@@ -929,14 +1216,17 @@ void cx231xx_uninit_bulk(struct cx231xx *dev)
 
 	cx231xx_isocdbg("cx231xx: called cx231xx_uninit_bulk\n");
 
+	cx231xx_stop_ts_recovery(dev);
+	/* Leave receivers queued until the bridge stops producing data. */
+	if (!(READ_ONCE(dev->state) & DEV_DISCONNECTED))
+		cx231xx_capture_start(dev, 0,
+				       dev->mode_tv ? TS1_serial_mode : Raw_Video);
+
 	dev->video_mode.bulk_ctl.nfields = -1;
 	for (i = 0; i < dev->video_mode.bulk_ctl.num_bufs; i++) {
 		urb = dev->video_mode.bulk_ctl.urb[i];
 		if (urb) {
-			if (!irqs_disabled())
-				usb_kill_urb(urb);
-			else
-				usb_unlink_urb(urb);
+			usb_kill_urb(urb);
 
 			if (dev->video_mode.bulk_ctl.transfer_buffer[i]) {
 				usb_free_coherent(dev->udev,
@@ -966,13 +1256,6 @@ void cx231xx_uninit_bulk(struct cx231xx *dev)
 	dev->video_mode.bulk_ctl.transfer_buffer = NULL;
 	dev->video_mode.bulk_ctl.num_bufs = 0;
 	dma_q->p_left_data = NULL;
-
-	if (dev->mode_tv == 0)
-		cx231xx_capture_start(dev, 0, Raw_Video);
-	else
-		cx231xx_capture_start(dev, 0, TS1_serial_mode);
-
-
 }
 EXPORT_SYMBOL_GPL(cx231xx_uninit_bulk);
 
@@ -998,7 +1281,6 @@ int cx231xx_init_isoc(struct cx231xx *dev, int max_packets,
 		return -ENOMEM;
 
 	dev->video_mode.isoc_ctl.isoc_copy = isoc_copy;
-	dev->video_mode.isoc_ctl.num_bufs = num_bufs;
 	dma_q->pos = 0;
 	dma_q->is_partial_line = 0;
 	dma_q->last_sav = 0;
@@ -1019,24 +1301,16 @@ int cx231xx_init_isoc(struct cx231xx *dev, int max_packets,
 		dma_q->partial_buf[i] = 0;
 
 	dev->video_mode.isoc_ctl.urb =
-	    kcalloc(num_bufs, sizeof(void *), GFP_KERNEL);
-	if (!dev->video_mode.isoc_ctl.urb) {
-		dev_err(dev->dev,
-			"cannot alloc memory for usb buffers\n");
-		kfree(dma_q->p_left_data);
-		return -ENOMEM;
-	}
-
+		kcalloc(num_bufs, sizeof(struct urb *), GFP_KERNEL);
 	dev->video_mode.isoc_ctl.transfer_buffer =
-	    kcalloc(num_bufs, sizeof(void *), GFP_KERNEL);
-	if (!dev->video_mode.isoc_ctl.transfer_buffer) {
-		dev_err(dev->dev,
-			"cannot allocate memory for usbtransfer\n");
-		kfree(dev->video_mode.isoc_ctl.urb);
-		kfree(dma_q->p_left_data);
+		kcalloc(num_bufs, sizeof(void *), GFP_KERNEL);
+	if (!dev->video_mode.isoc_ctl.urb ||
+	    !dev->video_mode.isoc_ctl.transfer_buffer) {
+		/* num_bufs stays zero until both arrays exist. */
+		cx231xx_uninit_isoc(dev);
 		return -ENOMEM;
 	}
-
+	dev->video_mode.isoc_ctl.num_bufs = num_bufs;
 	dev->video_mode.isoc_ctl.max_pkt_size = max_pkt_size;
 	dev->video_mode.isoc_ctl.buf = NULL;
 
@@ -1103,11 +1377,12 @@ int cx231xx_init_isoc(struct cx231xx *dev, int max_packets,
 		}
 	}
 
-	if (dev->mode_tv == 0)
-		cx231xx_capture_start(dev, 1, Raw_Video);
-	else
-		cx231xx_capture_start(dev, 1, TS1_serial_mode);
-
+	rc = cx231xx_capture_start(dev, 1,
+				   dev->mode_tv ? TS1_serial_mode : Raw_Video);
+	if (rc < 0) {
+		cx231xx_uninit_isoc(dev);
+		return rc;
+	}
 	return 0;
 }
 EXPORT_SYMBOL_GPL(cx231xx_init_isoc);
@@ -1125,17 +1400,18 @@ int cx231xx_init_bulk(struct cx231xx *dev, int max_packets,
 	struct urb *urb;
 	int rc;
 
-	dev->video_input = dev->video_input > 2 ? 2 : dev->video_input;
-
-	cx231xx_coredbg("Setting Video mux to %d\n", dev->video_input);
-
-	video_mux(dev, dev->video_input);
+	/* video_mux also reprograms the analog audio DSP. In particular,
+	 * active_mode may still say RADIO after a previous FM session.
+	 */
+	if (dev->model != CX231XX_BOARD_AVERMEDIA_H830 || !dev->mode_tv) {
+		dev->video_input = min_t(unsigned int, dev->video_input, 2);
+		video_mux(dev, dev->video_input);
+	}
 
 	/* De-allocates all pending stuff */
 	cx231xx_uninit_bulk(dev);
 
 	dev->video_mode.bulk_ctl.bulk_copy = bulk_copy;
-	dev->video_mode.bulk_ctl.num_bufs = num_bufs;
 	dma_q->pos = 0;
 	dma_q->is_partial_line = 0;
 	dma_q->last_sav = 0;
@@ -1155,22 +1431,15 @@ int cx231xx_init_bulk(struct cx231xx *dev, int max_packets,
 		dma_q->partial_buf[i] = 0;
 
 	dev->video_mode.bulk_ctl.urb =
-	    kcalloc(num_bufs, sizeof(void *), GFP_KERNEL);
-	if (!dev->video_mode.bulk_ctl.urb) {
-		dev_err(dev->dev,
-			"cannot alloc memory for usb buffers\n");
-		return -ENOMEM;
-	}
-
+		kcalloc(num_bufs, sizeof(struct urb *), GFP_KERNEL);
 	dev->video_mode.bulk_ctl.transfer_buffer =
-	    kcalloc(num_bufs, sizeof(void *), GFP_KERNEL);
-	if (!dev->video_mode.bulk_ctl.transfer_buffer) {
-		dev_err(dev->dev,
-			"cannot allocate memory for usbtransfer\n");
-		kfree(dev->video_mode.bulk_ctl.urb);
+		kcalloc(num_bufs, sizeof(void *), GFP_KERNEL);
+	if (!dev->video_mode.bulk_ctl.urb ||
+	    !dev->video_mode.bulk_ctl.transfer_buffer) {
+		cx231xx_uninit_bulk(dev);
 		return -ENOMEM;
 	}
-
+	dev->video_mode.bulk_ctl.num_bufs = num_bufs;
 	dev->video_mode.bulk_ctl.max_pkt_size = max_pkt_size;
 	dev->video_mode.bulk_ctl.buf = NULL;
 
@@ -1223,7 +1492,20 @@ int cx231xx_init_bulk(struct cx231xx *dev, int max_packets,
 
 	init_waitqueue_head(&dma_q->wq);
 
-	/* submit urbs and enables IRQ */
+	/*
+	 * Only note a halt for now. The restart has to wait until all URBs are
+	 * set up.
+	 */
+	atomic_set(&dev->ts_halts, 0);
+	spin_lock_irq(&dev->video_mode.slock);
+	dev->ts_halted = false;
+	dev->ts_data = false;
+	dev->ts_silent = false;
+	dev->ts_idle = 0;
+	/* No data before the tuner locks: no hurry until it has flowed. */
+	dev->ts_retries = CX231XX_TS_QUICK_RETRIES;
+	spin_unlock_irq(&dev->video_mode.slock);
+
 	for (i = 0; i < dev->video_mode.bulk_ctl.num_bufs; i++) {
 		rc = usb_submit_urb(dev->video_mode.bulk_ctl.urb[i],
 				    GFP_ATOMIC);
@@ -1235,11 +1517,20 @@ int cx231xx_init_bulk(struct cx231xx *dev, int max_packets,
 		}
 	}
 
-	if (dev->mode_tv == 0)
-		cx231xx_capture_start(dev, 1, Raw_Video);
-	else
-		cx231xx_capture_start(dev, 1, TS1_serial_mode);
-
+	rc = cx231xx_capture_start(dev, 1,
+				   dev->mode_tv ? TS1_serial_mode : Raw_Video);
+	if (rc < 0) {
+		cx231xx_uninit_bulk(dev);
+		return rc;
+	}
+	spin_lock_irq(&dev->video_mode.slock);
+	WRITE_ONCE(dev->ts_running, dev->mode_tv == 1);
+	if (dev->ts_halted && cx231xx_ts_active(dev))
+		schedule_work(&dev->ts_halt_work);
+	if (cx231xx_ts_active(dev))
+		schedule_delayed_work(&dev->ts_watch_work,
+				      cx231xx_ts_watch_delay(dev));
+	spin_unlock_irq(&dev->video_mode.slock);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(cx231xx_init_bulk);
@@ -1458,7 +1749,8 @@ EXPORT_SYMBOL_GPL(cx231xx_dev_init);
 void cx231xx_dev_uninit(struct cx231xx *dev)
 {
 	/* Un Initialize I2C bus */
-	cx231xx_i2c_mux_unregister(dev);
+	if (dev->muxc)
+		cx231xx_i2c_mux_unregister(dev);
 	cx231xx_i2c_unregister(&dev->i2c_bus[2]);
 	cx231xx_i2c_unregister(&dev->i2c_bus[1]);
 	cx231xx_i2c_unregister(&dev->i2c_bus[0]);

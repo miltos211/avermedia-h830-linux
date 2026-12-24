@@ -4,6 +4,7 @@
 		      USB video capture devices
 
    Copyright (C) 2008 <srinivasa.deevi at conexant dot com>
+   Modified 2026 for the AVerMedia H830
 
    This program contains the specific code to control the avdecoder chip and
    other related usb control functions for cx231xx based chipset.
@@ -26,7 +27,6 @@
 
 #include "cx231xx-dif.h"
 
-#define TUNER_MODE_FM_RADIO 0
 /******************************************************************************
 			-: BLOCK ARRANGEMENT :-
 	I2S block ----------------------|
@@ -538,6 +538,19 @@ static int vid_blk_read_word(struct cx231xx *dev, u16 saddr, u32 *data)
 	return cx231xx_read_i2c_data(dev, VID_BLK_I2C_ADDRESS,
 					saddr, 2, data, 4);
 }
+
+/* For the debugfs files in cx231xx-dvb.c. */
+int cx231xx_vid_blk_read_word(struct cx231xx *dev, u16 saddr, u32 *data)
+{
+	return vid_blk_read_word(dev, saddr, data);
+}
+EXPORT_SYMBOL_GPL(cx231xx_vid_blk_read_word);
+
+int cx231xx_vid_blk_write_word(struct cx231xx *dev, u16 saddr, u32 data)
+{
+	return vid_blk_write_word(dev, saddr, data);
+}
+EXPORT_SYMBOL_GPL(cx231xx_vid_blk_write_word);
 int cx231xx_check_fw(struct cx231xx *dev)
 {
 	u8 temp = 0;
@@ -1066,8 +1079,102 @@ int cx231xx_do_mode_ctrl_overrides(struct cx231xx *dev)
 	return status;
 }
 
+/*
+ * FM setup, from a USB capture of the Windows driver.
+ *
+ * Keep AUD_CONFIG in STD_DET_CTL at 0xfa: only then does the audio firmware
+ * correct its FM preset for this chip. The 0xf9 that cx25840 writes turns
+ * stations into noise.
+ *
+ * Do not write AUTOCONFIG_REG = 1, although the Windows driver does. The
+ * firmware can then wait forever for its own measurements: no mode changes, no
+ * stereo.
+ */
+struct cx231xx_vid_blk_reg {
+	u16 reg;
+	u32 val;
+};
+
+/* The Dif_set_array tables only cover 3-16 MHz, so FM needs its own. */
+static const struct cx231xx_vid_blk_reg cx231xx_fm_dif_setup[] = {
+	{ DIF_MISC_CTRL,	0x7a080000 },
+	{ DIF_COMP_FLT_CTRL,	0x00000000 },
+	{ DIF_AV_SEP_CTRL,	0x01312b13 },
+	{ DIF_PLL_FREQ_WORD,	0x905a1cac },
+	{ DIF_BPF_COEFF01,	0x0000fffe },
+	{ DIF_BPF_COEFF23,	0xfff7fff5 },
+	{ DIF_BPF_COEFF45,	0x0005002f },
+	{ DIF_BPF_COEFF67,	0x0054003c },
+	{ DIF_BPF_COEFF89,	0xffc5ff22 },
+	{ DIF_BPF_COEFF1011,	0xfedfff82 },
+	{ DIF_BPF_COEFF1213,	0x00fc0267 },
+	{ DIF_BPF_COEFF1415,	0x0276007e },
+	{ DIF_BPF_COEFF1617,	0xfd51fb1c },
+	{ DIF_BPF_COEFF1819,	0xfbfe003e },
+	{ DIF_BPF_COEFF2021,	0x05830802 },
+	{ DIF_BPF_COEFF2223,	0x0529fdec },
+	{ DIF_BPF_COEFF2425,	0xf6c8f4fe },
+	{ DIF_BPF_COEFF2627,	0xfabd04ff },
+	{ DIF_BPF_COEFF2829,	0x0d0d0cf6 },
+	{ DIF_BPF_COEFF3031,	0x03f8f78f },
+	{ DIF_BPF_COEFF3233,	0xf00af2d7 },
+	{ DIF_BPF_COEFF3435,	0xfe850b7b },
+	{ DIF_BPF_COEFF36,	0x110d0000 },
+	{ MODE_CTRL,		0x00017824 },
+	{ DIF_AGC_IF_REF,	0x444c1380 },
+	/* From the same capture; about 14 dB less noise than the TV value. */
+	{ DIF_AGC_CTRL_IF,	0xff002600 },
+};
+
+static const struct cx231xx_vid_blk_reg cx231xx_fm_audio_setup[] = {
+	{ SRC1_CTL,		0x0801867c },
+	{ SRC2_CTL,		0x0801867c },
+	{ SRC3_CTL,		0x08014faa },
+	{ SRC4_CTL,		0x08014faa },
+	{ SRC6_CTL,		0x08014faa },
+	{ ANALOG_DEMOD_CTL,	0x57630491 },
+	{ FM_CTL,		0xe0c4e0c4 },
+	{ DEMATRIX_CTL,		0x00800000 },
+	{ IF_SRC_CTL,		0x000031c0 },
+	{ STD_DET_CTL,		0x000404fa },
+};
+
+static int cx231xx_write_reg_seq(struct cx231xx *dev,
+				 const struct cx231xx_vid_blk_reg *seq, size_t n)
+{
+	int status = 0;
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		status = vid_blk_write_word(dev, seq[i].reg, seq[i].val);
+		if (status < 0)
+			return status;
+	}
+
+	return status;
+}
+
 int cx231xx_unmute_audio(struct cx231xx *dev)
 {
+	u32 path;
+	int ret;
+
+	/*
+	 * After TV the decoder can stay muted, waiting for a TV standard.
+	 * Changing the volume does not undo that.
+	 */
+	if (dev->model == CX231XX_BOARD_AVERMEDIA_H830 &&
+	    dev->active_mode == V4L2_TUNER_RADIO) {
+		ret = vid_blk_read_word(dev, PATH1_CTL1, &path);
+		if (ret < 0)
+			return ret;
+		if (path == 0x1f063870) {
+			ret = vid_blk_write_byte(dev, PATH1_CTL1 + 3, 0x01);
+			if (ret < 0)
+				return ret;
+		}
+	}
+
 	return vid_blk_write_byte(dev, PATH1_VOL_CTL, 0x24);
 }
 EXPORT_SYMBOL_GPL(cx231xx_unmute_audio);
@@ -1086,6 +1193,14 @@ int cx231xx_set_audio_input(struct cx231xx *dev, u8 input)
 {
 	int status = 0;
 	enum AUDIO_INPUT ainput = AUDIO_INPUT_LINE;
+
+	/*
+	 * FM comes from the tuner through the SIF, whatever the input's amux
+	 * says.
+	 */
+	if (dev->active_mode == V4L2_TUNER_RADIO)
+		return cx231xx_set_audio_decoder_input(dev,
+						       AUDIO_INPUT_TUNER_FM);
 
 	switch (INPUT(input)->amux) {
 	case CX231XX_AMUX_VIDEO:
@@ -1108,14 +1223,16 @@ int cx231xx_set_audio_decoder_input(struct cx231xx *dev,
 				    enum AUDIO_INPUT audio_input)
 {
 	u32 dwval;
-	int status;
-	u8 gen_ctrl;
+	int status, ret;
+	u8 gen_ctrl, current_ctrl;
 	u32 value = 0;
 
-	/* Put it in soft reset   */
 	status = vid_blk_read_byte(dev, GENERAL_CTL, &gen_ctrl);
-	gen_ctrl |= 1;
-	status = vid_blk_write_byte(dev, GENERAL_CTL, gen_ctrl);
+	if (status < 0)
+		return status;
+	status = vid_blk_write_byte(dev, GENERAL_CTL, gen_ctrl | 1);
+	if (status < 0)
+		return status;
 
 	switch (audio_input) {
 	case AUDIO_INPUT_LINE:
@@ -1226,10 +1343,23 @@ int cx231xx_set_audio_decoder_input(struct cx231xx *dev,
 		break;
 
 	case AUDIO_INPUT_TUNER_FM:
-		/*  use SIF for FM radio
-		   setupFM();
-		   setAudioStandard(_audio_standard);
+		/*
+		 * The Windows driver does not stop the audio firmware for FM
+		 * either.
 		 */
+
+		status = cx231xx_write_reg_seq(dev, cx231xx_fm_audio_setup,
+					ARRAY_SIZE(cx231xx_fm_audio_setup));
+		if (status < 0)
+			break;
+
+		/* The H830 tuner map supplies a 6.6 MHz IF to the DIF. */
+		if (dev->board.tuner_type == TUNER_NXP_TDA18271)
+			status = cx231xx_read_modify_write_i2c_dword(dev,
+					VID_BLK_I2C_ADDRESS,
+					CHIP_CTRL,
+					FLD_SIF_EN,
+					cx231xx_set_field(FLD_SIF_EN, 0));
 		break;
 
 	case AUDIO_INPUT_MUTE:
@@ -1237,12 +1367,13 @@ int cx231xx_set_audio_decoder_input(struct cx231xx *dev,
 		break;
 	}
 
-	/* Take it out of soft reset */
-	status = vid_blk_read_byte(dev, GENERAL_CTL, &gen_ctrl);
-	gen_ctrl &= ~1;
-	status = vid_blk_write_byte(dev, GENERAL_CTL, gen_ctrl);
-
-	return status;
+	ret = vid_blk_read_byte(dev, GENERAL_CTL, &current_ctrl);
+	if (ret < 0) {
+		vid_blk_write_byte(dev, GENERAL_CTL, gen_ctrl & ~1);
+		return status < 0 ? status : ret;
+	}
+	ret = vid_blk_write_byte(dev, GENERAL_CTL, current_ctrl & ~1);
+	return status < 0 ? status : ret;
 }
 
 /******************************************************************************
@@ -1530,9 +1661,10 @@ void cx231xx_Setup_AFE_for_LowIF(struct cx231xx *dev)
 	afe_write_byte(dev, ADC_PWRDN_CLAMP_CH3, value);
 }
 
-void cx231xx_set_Colibri_For_LowIF(struct cx231xx *dev, u32 if_freq,
+int cx231xx_set_Colibri_For_LowIF(struct cx231xx *dev, u32 if_freq,
 		 u8 spectral_invert, u32 mode)
 {
+	int ret;
 	u32 colibri_carrier_offset = 0;
 	u32 func_mode = 0x01; /* Device has a DIF if this function is called */
 	u32 standard = 0;
@@ -1543,16 +1675,22 @@ void cx231xx_set_Colibri_For_LowIF(struct cx231xx *dev, u32 if_freq,
 	value[1] = (u8) 0x6F;
 	value[2] = (u8) 0x6F;
 	value[3] = (u8) 0x6F;
-	cx231xx_write_ctrl_reg(dev, VRT_SET_REGISTER,
-					PWR_CTL_EN, value, 4);
+	ret = cx231xx_write_ctrl_reg(dev, VRT_SET_REGISTER,
+				      PWR_CTL_EN, value, 4);
+	if (ret < 0)
+		return ret;
 
 	/*Set colibri for low IF*/
-	cx231xx_afe_set_mode(dev, AFE_MODE_LOW_IF);
+	ret = cx231xx_afe_set_mode(dev, AFE_MODE_LOW_IF);
+	if (ret < 0)
+		return ret;
 
 	/* Set C2HH for low IF operation.*/
 	standard = dev->norm;
-	cx231xx_dif_configure_C2HH_for_low_IF(dev, dev->active_mode,
-						       func_mode, standard);
+	ret = cx231xx_dif_configure_C2HH_for_low_IF(dev, dev->active_mode,
+						     func_mode, standard);
+	if (ret < 0)
+		return ret;
 
 	/* Get colibri offsets.*/
 	colibri_carrier_offset = cx231xx_Get_Colibri_CarrierOffset(mode,
@@ -1562,8 +1700,8 @@ void cx231xx_set_Colibri_For_LowIF(struct cx231xx *dev, u32 if_freq,
 		     colibri_carrier_offset, standard);
 
 	/* Set the band Pass filter for DIF*/
-	cx231xx_set_DIF_bandpass(dev, (if_freq+colibri_carrier_offset),
-				 spectral_invert, mode);
+	return cx231xx_set_DIF_bandpass(dev, if_freq + colibri_carrier_offset,
+					 spectral_invert, mode);
 }
 
 u32 cx231xx_Get_Colibri_CarrierOffset(u32 mode, u32 standerd)
@@ -1584,7 +1722,7 @@ u32 cx231xx_Get_Colibri_CarrierOffset(u32 mode, u32 standerd)
 	return colibri_carrier_offset;
 }
 
-void cx231xx_set_DIF_bandpass(struct cx231xx *dev, u32 if_freq,
+int cx231xx_set_DIF_bandpass(struct cx231xx *dev, u32 if_freq,
 		 u8 spectral_invert, u32 mode)
 {
 	unsigned long pll_freq_word;
@@ -1597,8 +1735,8 @@ void cx231xx_set_DIF_bandpass(struct cx231xx *dev, u32 if_freq,
 
 
 	if (mode == TUNER_MODE_FM_RADIO) {
-		pll_freq_word = 0x905A1CAC;
-		vid_blk_write_word(dev, DIF_PLL_FREQ_WORD,  pll_freq_word);
+		return cx231xx_write_reg_seq(dev, cx231xx_fm_dif_setup,
+					ARRAY_SIZE(cx231xx_fm_dif_setup));
 
 	} else /*KSPROPERTY_TUNER_MODE_TV*/{
 		/* Calculate the PLL frequency word based on the adjusted if_freq*/
@@ -1643,6 +1781,7 @@ void cx231xx_set_DIF_bandpass(struct cx231xx *dev, u32 if_freq,
 			Dif_set_array[i].register_address, Dif_set_array[i].value);
 		}
 	}
+	return 0;
 }
 
 /******************************************************************************
@@ -1656,18 +1795,29 @@ int cx231xx_dif_configure_C2HH_for_low_IF(struct cx231xx *dev, u32 mode,
 
 	if (mode == V4L2_TUNER_RADIO) {
 		/* C2HH */
-		/* lo if big signal */
+		/*
+		 * lo if big signal. The H830 needs 2 here, as its Windows
+		 * driver writes: with 1 the FM audio is exact digital zero.
+		 */
 		status = cx231xx_reg_mask_write(dev,
 				VID_BLK_I2C_ADDRESS, 32,
-				AFE_CTRL_C2HH_SRC_CTRL, 30, 31, 0x1);
+				AFE_CTRL_C2HH_SRC_CTRL, 30, 31,
+				dev->model == CX231XX_BOARD_AVERMEDIA_H830 ?
+				0x2 : 0x1);
+		if (status < 0)
+			return status;
 		/* FUNC_MODE = DIF */
 		status = cx231xx_reg_mask_write(dev,
 				VID_BLK_I2C_ADDRESS, 32,
 				AFE_CTRL_C2HH_SRC_CTRL, 23, 24, function_mode);
+		if (status < 0)
+			return status;
 		/* IF_MODE */
 		status = cx231xx_reg_mask_write(dev,
 				VID_BLK_I2C_ADDRESS, 32,
 				AFE_CTRL_C2HH_SRC_CTRL, 15, 22, 0xFF);
+		if (status < 0)
+			return status;
 		/* no inv */
 		status = cx231xx_reg_mask_write(dev,
 				VID_BLK_I2C_ADDRESS, 32,
@@ -2777,6 +2927,7 @@ int cx231xx_set_gpio_value(struct cx231xx *dev, int pin_number, int pin_value)
 
 	return status;
 }
+EXPORT_SYMBOL_GPL(cx231xx_set_gpio_value);
 
 /*****************************************************************************
 *                      G P I O I2C related functions                         *

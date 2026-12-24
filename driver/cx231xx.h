@@ -4,6 +4,7 @@
 
    Copyright (C) 2008 <srinivasa.deevi at conexant dot com>
 	Based on em28xx driver
+   Modified 2026 for the AVerMedia H830
 
  */
 
@@ -28,6 +29,7 @@
 #include <media/i2c/ir-kbd-i2c.h>
 
 #include "cx231xx-reg.h"
+#include "af9033.h"
 #include "cx231xx-pcb-cfg.h"
 #include "cx231xx-conf-reg.h"
 
@@ -70,6 +72,7 @@
 #define CX231XX_BOARD_THE_IMAGING_SOURCE_DFG_USB2_PRO 25
 #define CX231XX_BOARD_HAUPPAUGE_935C 26
 #define CX231XX_BOARD_HAUPPAUGE_975 27
+#define CX231XX_BOARD_AVERMEDIA_H830 28
 
 /* Limits minimum and default number of buffers */
 #define CX231XX_MIN_BUF                 4
@@ -390,6 +393,20 @@ enum AFE_MODE {
 	AFE_MODE_JAPAN_HI_IF
 };
 
+/* Not the values of dev->active_mode, which holds a V4L2_TUNER_*. */
+#define TUNER_MODE_FM_RADIO	0
+#define TUNER_MODE_TV		1
+
+/* Who owns the tuner, see cx231xx_mode_acquire(). Not a hardware value. */
+enum h830_mode {
+	H830_MODE_IDLE = 0,
+	H830_MODE_DVB,
+	H830_MODE_ANALOG_TV,
+	H830_MODE_FM,
+	H830_MODE_COMPOSITE,
+	H830_MODE_SVIDEO,
+};
+
 enum AUDIO_INPUT {
 	AUDIO_INPUT_MUTE,
 	AUDIO_INPUT_LINE,
@@ -399,6 +416,15 @@ enum AUDIO_INPUT {
 };
 
 #define CX231XX_AUDIO_BUFS              5
+
+/* Failed URBs in a row before the capture is given up. */
+#define CX231XX_AUDIO_MAX_URB_ERRORS	16
+
+/*
+ * Stalls in a row before the stream is declared dead. Programs restart after an
+ * xrun, so on a silent endpoint they would do that forever.
+ */
+#define CX231XX_AUDIO_MAX_STALLS	3
 #define CX231XX_NUM_AUDIO_PACKETS       16
 #define CX231XX_ISO_NUM_AUDIO_PACKETS	64
 
@@ -417,7 +443,7 @@ struct cx231xx_audio {
 	unsigned int hwptr_done_capture;
 	struct snd_card *sndcard;
 
-	int users, shutdown;
+	int users; /* updated under dev->lock and dev->mode_lock */
 	/* locks */
 	spinlock_t slock;
 
@@ -426,6 +452,15 @@ struct cx231xx_audio {
 	int num_alt;		/* Number of alternative settings */
 	unsigned int *alt_max_pkt_size;	/* array of wMaxPacketSize */
 	u16 end_point_addr;
+
+	struct delayed_work stall_work;
+	unsigned long last_data;	/* jiffies of the last non-empty URB */
+	atomic_t urb_errors;	/* consecutive URB completion errors */
+	atomic_t stalls;	/* consecutive stalls with no data between */
+
+	bool shutdown; /* protected by slock */
+	bool ep_enabled; /* bridge is sending; trigger worker only */
+	unsigned int halted_pipe;
 };
 
 /*****************************************************************/
@@ -463,7 +498,7 @@ struct cx231xx_i2c_xfer_data {
 	u8 direction;		/* 1 - IN, 0 - OUT */
 	u8 saddr_len;		/* sub address len */
 	u16 saddr_dat;		/* sub addr data */
-	u8 buf_size;		/* buffer size */
+	u16 buf_size;		/* buffer size */
 	u8 *p_buffer;		/* pointer to the buffer */
 };
 
@@ -559,6 +594,10 @@ struct cx231xx_tsport {
 };
 
 /* main device struct */
+struct h830_ite;
+struct dvb_frontend;
+struct dentry;
+
 struct cx231xx {
 	/* generic device properties */
 	char name[30];		/* name (including minor) of the device */
@@ -588,6 +627,16 @@ struct cx231xx {
 	struct v4l2_ctrl_handler radio_ctrl_handler;
 	struct cx2341x_handler mpeg_ctrl_handler;
 
+	struct work_struct ts_halt_work;	/* restart a halted TS endpoint */
+	/* video_mode.slock serializes publication, halt queueing and stop. */
+	bool ts_running;
+	bool ts_halted;
+	atomic_t ts_halts;			/* halts since data last arrived */
+	struct delayed_work ts_watch_work;	/* catch a halt nobody reported */
+	bool ts_data;				/* data arrived since the last look */
+	bool ts_silent;				/* restart was asked for by the watch */
+	unsigned int ts_idle;			/* looks in a row without data */
+	unsigned int ts_retries;		/* restarts since data last arrived */
 	struct work_struct wq_trigger;		/* Trigger to start/stop audio for alsa module */
 	atomic_t	   stream_started;	/* stream should be running if true */
 
@@ -598,6 +647,26 @@ struct cx231xx {
 
 	/* I2C adapters: Master 1 & 2 (External) & Master 3 (Internal only) */
 	struct cx231xx_i2c i2c_bus[3];
+
+	/* H830: ITE command bus to the AF9033, and the af9033 i2c client */
+	struct h830_ite *h830_ite;
+	struct i2c_client *h830_demod_client;
+	struct af9033_config h830_af9033_cfg;
+	/* af9033's own ops.init, chained from ours -- see cx231xx-dvb.c */
+	int (*h830_fe_init)(struct dvb_frontend *fe);
+	int (*h830_fe_set_frontend)(struct dvb_frontend *fe);
+	/* tda18271's own ops, see h830_tuner_guard() */
+	int (*h830_tuner_init)(struct dvb_frontend *fe);
+	int (*h830_tuner_sleep)(struct dvb_frontend *fe);
+	int (*h830_tuner_set_params)(struct dvb_frontend *fe);
+	bool h830_revive_failed;	/* wait until h830_revive_next */
+	unsigned long h830_revive_next;
+
+	/* debugfs root for the demodulator diagnostics, see cx231xx-dvb.c */
+	struct dentry *h830_dbg_dir;
+	/* last result of 'reg', kept between two opens */
+	char h830_dbg_out[192];
+	size_t h830_dbg_len;
 	struct i2c_mux_core *muxc;
 	struct i2c_adapter *i2c_mux_adap[2];
 
@@ -652,7 +721,6 @@ struct cx231xx {
 	struct cx231xx_video_mode sliced_cc_mode;
 	struct cx231xx_video_mode ts1_mode;
 
-	atomic_t devlist_count;
 
 	struct usb_device *udev;	/* the usb device */
 	char urb_buf[URB_MAX_CTRL_SIZE];	/* urb control msg buffer */
@@ -696,6 +764,25 @@ struct cx231xx {
 	/* video related parameters */
 	u32 video_input;
 	u32 active_mode;
+
+	/* Set on first use, not in open(). See cx231xx_prepare_analog(). */
+	bool analog_configured;
+	unsigned int analog_users; /* configuring handles and active vb2 streams */
+	bool radio_configured;
+
+	/* FM stereo, decided after each tune. Protected by lock. */
+	struct delayed_work fm_stereo_work;
+	bool fm_stereo;
+	unsigned int fm_looks;
+	unsigned int fm_hits;
+
+	/* Counts active operations, not open nodes. */
+	struct mutex mode_lock;
+	enum h830_mode mode_active;
+	unsigned int mode_users;
+	enum h830_mode mode_held;	/* what the analog path must release */
+	struct mutex tuner_lock;	/* held while DVB talks to the tuner */
+
 	u8 vbi_or_sliced_cc_mode;	/* 0 - vbi ; 1 - sliced cc mode */
 	enum cx231xx_std_mode std_mode;	/* 0 - Air; 1 - cable */
 
@@ -783,10 +870,10 @@ int cx231xx_i2s_blk_set_audio_input(struct cx231xx *dev, u8 audio_input);
 /* DIF related functions */
 int cx231xx_dif_configure_C2HH_for_low_IF(struct cx231xx *dev, u32 mode,
 					  u32 function_mode, u32 standard);
-void cx231xx_set_Colibri_For_LowIF(struct cx231xx *dev, u32 if_freq,
+int cx231xx_set_Colibri_For_LowIF(struct cx231xx *dev, u32 if_freq,
 					 u8 spectral_invert, u32 mode);
 u32 cx231xx_Get_Colibri_CarrierOffset(u32 mode, u32 standerd);
-void cx231xx_set_DIF_bandpass(struct cx231xx *dev, u32 if_freq,
+int cx231xx_set_DIF_bandpass(struct cx231xx *dev, u32 if_freq,
 					 u8 spectral_invert, u32 mode);
 void cx231xx_Setup_AFE_for_LowIF(struct cx231xx *dev);
 void reset_s5h1432_demod(struct cx231xx *dev);
@@ -874,7 +961,10 @@ void cx231xx_stop_TS1(struct cx231xx *dev);
 void cx231xx_start_TS1(struct cx231xx *dev);
 void cx231xx_uninit_isoc(struct cx231xx *dev);
 void cx231xx_uninit_bulk(struct cx231xx *dev);
+void cx231xx_init_ts_recovery(struct cx231xx *dev);
+void cx231xx_init_fm_stereo(struct cx231xx *dev);
 int cx231xx_set_mode(struct cx231xx *dev, enum cx231xx_mode set_mode);
+int cx231xx_h830_set_agc(struct cx231xx *dev, bool analog);
 int cx231xx_unmute_audio(struct cx231xx *dev);
 int cx231xx_ep5_bulkout(struct cx231xx *dev, u8 *firmware, u16 size);
 void cx231xx_disable656(struct cx231xx *dev);
@@ -883,13 +973,8 @@ int cx231xx_demod_reset(struct cx231xx *dev);
 int cx231xx_gpio_set(struct cx231xx *dev, struct cx231xx_reg_seq *gpio);
 
 /* Device list functions */
-void cx231xx_release_resources(struct cx231xx *dev);
 void cx231xx_release_analog_resources(struct cx231xx *dev);
 int cx231xx_register_analog_devices(struct cx231xx *dev);
-void cx231xx_remove_from_devlist(struct cx231xx *dev);
-void cx231xx_add_into_devlist(struct cx231xx *dev);
-void cx231xx_init_extension(struct cx231xx *dev);
-void cx231xx_close_extension(struct cx231xx *dev);
 
 /* hardware init functions */
 int cx231xx_dev_init(struct cx231xx *dev);
@@ -919,12 +1004,24 @@ int cx231xx_set_video_input_mux(struct cx231xx *dev, u8 input);
 int cx231xx_set_decoder_video_input(struct cx231xx *dev, u8 pin_type, u8 input);
 int cx231xx_do_mode_ctrl_overrides(struct cx231xx *dev);
 int cx231xx_set_audio_input(struct cx231xx *dev, u8 input);
+int cx231xx_vid_blk_read_word(struct cx231xx *dev, u16 saddr, u32 *data);
+int cx231xx_vid_blk_write_word(struct cx231xx *dev, u16 saddr, u32 data);
 
 /* Provided by cx231xx-video.c */
-int cx231xx_register_extension(struct cx231xx_ops *dev);
-void cx231xx_unregister_extension(struct cx231xx_ops *dev);
+
+int cx231xx_prepare_analog(struct cx231xx *dev, enum h830_mode mode);
+
+int cx231xx_mode_acquire(struct cx231xx *dev, enum h830_mode mode);
+void cx231xx_mode_release(struct cx231xx *dev, enum h830_mode mode);
+const char *cx231xx_mode_name(enum h830_mode mode);
+void cx231xx_release_analog_mode(struct cx231xx *dev);
+int cx231xx_prepare_tv(struct cx231xx *dev, struct file *file);
+int cx231xx_prepare_radio(struct cx231xx *dev, struct file *file);
+
 void cx231xx_init_extension(struct cx231xx *dev);
 void cx231xx_close_extension(struct cx231xx *dev);
+int cx231xx_register_extension(struct cx231xx_ops *dev);
+void cx231xx_unregister_extension(struct cx231xx_ops *dev);
 void cx231xx_v4l2_create_entities(struct cx231xx *dev);
 int cx231xx_querycap(struct file *file, void *priv,
 			   struct v4l2_capability *cap);

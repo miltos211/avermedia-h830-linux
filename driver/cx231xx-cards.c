@@ -5,6 +5,7 @@
 
    Copyright (C) 2008 <srinivasa.deevi at conexant dot com>
 				Based on em28xx driver
+   Modified 2026 for the AVerMedia H830
 
  */
 
@@ -989,6 +990,50 @@ struct cx231xx_board cx231xx_boards[] = {
 			.gpio = NULL,
 		} },
 	},
+	[CX231XX_BOARD_AVERMEDIA_H830] = {
+		.name = "AVerMedia AVerTV Hybrid Volar HD (H830)",
+		/* The analog and DVB sides share one TDA18271 and its state. */
+		.tuner_type = TUNER_NXP_TDA18271,
+		.tuner_addr = 0x60,		/* found by i2c scan, 0xc0 >> 1 */
+		.tuner_i2c_master = I2C_2,
+		.tuner_sif_gpio = -1,
+		.tuner_scl_gpio = -1,
+		.tuner_sda_gpio = -1,
+		/*
+		 * 7-bit address; other drivers quote the 8-bit one, 0x38. The
+		 * H830 code itself uses neither field.
+		 */
+		.demod_addr = 0x1c,
+		.demod_i2c_master = I2C_1_MUX_3,
+		.has_dvb = 1,
+		.decoder = CX231XX_AVDECODER,
+		.output_mode = OUT_MODE_VIP11,
+		.ctl_pin_status_mask = 0xFFFFFFC4,
+		.agc_analog_digital_select_gpio = 0x0c,
+		.norm = V4L2_STD_PAL,
+		.input = {{
+				.type = CX231XX_VMUX_TELEVISION,
+				.vmux = CX231XX_VIN_3_1,
+				.amux = CX231XX_AMUX_VIDEO,
+				.gpio = NULL,
+			}, {
+				.type = CX231XX_VMUX_COMPOSITE1,
+				.vmux = CX231XX_VIN_2_1,
+				.amux = CX231XX_AMUX_LINE_IN,
+				.gpio = NULL,
+			}
+		},
+		/*
+		 * Makes cx231xx register /dev/radio. No board in mainline sets
+		 * it.
+		 */
+		.radio = {
+			.type = CX231XX_RADIO,
+			.vmux = CX231XX_VIN_2_1,
+			.amux = CX231XX_AMUX_VIDEO,	/* tuner audio via SIF */
+			.gpio = NULL,
+		},
+	},
 };
 const unsigned int cx231xx_bcount = ARRAY_SIZE(cx231xx_boards);
 
@@ -1073,6 +1118,8 @@ struct usb_device_id cx231xx_id_table[] = {
 	.driver_info = CX231XX_BOARD_ASTROMETA_T2HYBRID},
 	{USB_DEVICE(0x199e, 0x8002),
 	 .driver_info = CX231XX_BOARD_THE_IMAGING_SOURCE_DFG_USB2_PRO},
+	{USB_DEVICE(0x07ca, 0x0830),
+	 .driver_info = CX231XX_BOARD_AVERMEDIA_H830},
 	{},
 };
 
@@ -1152,6 +1199,18 @@ void cx231xx_pre_card_setup(struct cx231xx *dev)
 	if (CX231XX_BOARD_ASTROMETA_T2HYBRID == dev->model) {
 		/* turn on demodulator chip */
 		cx231xx_set_gpio_value(dev, 0x03, 0x01);
+	}
+
+	if (dev->model == CX231XX_BOARD_AVERMEDIA_H830) {
+		/*
+		 * Numbers and polarity are from AVerMedia's .inf, N_ is active
+		 * low.
+		 */
+		cx231xx_set_gpio_value(dev, 30, 1); /* Enable_Demod_1_2     */
+		cx231xx_set_gpio_value(dev, 29, 0); /* N_Enable_Demod_3_3   */
+		cx231xx_set_gpio_value(dev, 31, 1); /* Enable_Tuner         */
+		cx231xx_h830_set_agc(dev, false);   /* 20 and 28, per mode   */
+		msleep(50);
 	}
 
 	/* set the direction for GPIO pins */
@@ -1338,43 +1397,39 @@ void cx231xx_config_i2c(struct cx231xx *dev)
 	call_all(dev, video, s_stream, 1);
 }
 
-static void cx231xx_unregister_media_device(struct cx231xx *dev)
+/*
+ * Probe holds the first reference. Each video node and the sound card hold
+ * another until their final close.
+ */
+static void cx231xx_free_device(struct v4l2_device *v4l2_dev)
 {
+	struct cx231xx *dev = container_of(v4l2_dev, struct cx231xx, v4l2_dev);
+
 #ifdef CONFIG_MEDIA_CONTROLLER
-	if (dev->media_dev) {
-		media_device_unregister(dev->media_dev);
-		media_device_cleanup(dev->media_dev);
-		kfree(dev->media_dev);
-		dev->media_dev = NULL;
-	}
+	media_device_cleanup(dev->media_dev);
+	kfree(dev->media_dev);
 #endif
+	kfree(dev->ts1_mode.alt_max_pkt_size);
+	kfree(dev->sliced_cc_mode.alt_max_pkt_size);
+	kfree(dev->vbi_mode.alt_max_pkt_size);
+	kfree(dev->video_mode.alt_max_pkt_size);
+	put_device(dev->dev);
+	usb_put_dev(dev->udev);
+	clear_bit(dev->devno, &cx231xx_devused);
+	kfree(dev);
 }
 
-/*
- * cx231xx_realease_resources()
- * unregisters the v4l2,i2c and usb devices
- * called when the device gets disconnected or at module unload
-*/
-void cx231xx_release_resources(struct cx231xx *dev)
+/* Never wait for userspace here with dev->lock held. */
+static void cx231xx_disconnect_nodes(struct cx231xx *dev)
 {
-	cx231xx_ir_exit(dev);
-
+	mutex_lock(&dev->lock);
+	dev->state |= DEV_DISCONNECTED;
 	cx231xx_release_analog_resources(dev);
-
-	cx231xx_remove_from_devlist(dev);
-
-	/* Release I2C buses */
-	cx231xx_dev_uninit(dev);
-
-	/* delete v4l2 device */
-	v4l2_device_unregister(&dev->v4l2_dev);
-
-	cx231xx_unregister_media_device(dev);
-
-	usb_put_dev(dev->udev);
-
-	/* Mark device as unused */
-	clear_bit(dev->devno, &cx231xx_devused);
+	wake_up_interruptible_all(&dev->open);
+	wake_up_interruptible(&dev->wait_frame);
+	wake_up_interruptible(&dev->wait_stream);
+	mutex_unlock(&dev->lock);
+	cancel_delayed_work_sync(&dev->fm_stereo_work);
 }
 
 static int cx231xx_media_device_init(struct cx231xx *dev,
@@ -1406,6 +1461,10 @@ static int cx231xx_init_dev(struct cx231xx *dev, struct usb_device *udev,
 
 	dev->udev = udev;
 	mutex_init(&dev->lock);
+	mutex_init(&dev->mode_lock);
+	mutex_init(&dev->tuner_lock);
+	cx231xx_init_ts_recovery(dev);
+	cx231xx_init_fm_stereo(dev);
 	mutex_init(&dev->ctrl_urb_lock);
 	mutex_init(&dev->gpio_i2c_lock);
 	mutex_init(&dev->i2c_lock);
@@ -1487,31 +1546,8 @@ static int cx231xx_init_dev(struct cx231xx *dev, struct usb_device *udev,
 	/* init vbi dma queue */
 	INIT_LIST_HEAD(&dev->vbi_mode.vidq.active);
 
-	/* Reset other chips required if they are tied up with GPIO pins */
-	cx231xx_add_into_devlist(dev);
-
-	if (dev->board.has_417) {
-		dev_info(dev->dev, "attach 417 %d\n", dev->model);
-		if (cx231xx_417_register(dev) < 0) {
-			dev_err(dev->dev,
-				"%s() Failed to register 417 on VID_B\n",
-				__func__);
-		}
-	}
-
-	retval = cx231xx_register_analog_devices(dev);
-	if (retval)
-		goto err_analog;
-
-	cx231xx_ir_init(dev);
-
-	cx231xx_init_extension(dev);
-
 	return 0;
-err_analog:
-	cx231xx_unregister_media_device(dev);
-	cx231xx_release_analog_resources(dev);
-	cx231xx_remove_from_devlist(dev);
+
 err_dev_init:
 	cx231xx_dev_uninit(dev);
 	return retval;
@@ -1548,7 +1584,6 @@ static void flush_request_modules(struct cx231xx *dev)
 
 static int cx231xx_init_v4l2(struct cx231xx *dev,
 			     struct usb_device *udev,
-			     struct usb_interface *interface,
 			     int isoc_pipe)
 {
 	struct usb_interface *uif;
@@ -1577,8 +1612,8 @@ static int cx231xx_init_v4l2(struct cx231xx *dev,
 		 dev->video_mode.end_point_addr,
 		 dev->video_mode.num_alt);
 
-	dev->video_mode.alt_max_pkt_size = devm_kmalloc_array(&interface->dev, 32,
-							      dev->video_mode.num_alt, GFP_KERNEL);
+	dev->video_mode.alt_max_pkt_size =
+		kmalloc_array(dev->video_mode.num_alt, sizeof(unsigned int), GFP_KERNEL);
 	if (dev->video_mode.alt_max_pkt_size == NULL)
 		return -ENOMEM;
 
@@ -1619,8 +1654,8 @@ static int cx231xx_init_v4l2(struct cx231xx *dev,
 		 dev->vbi_mode.num_alt);
 
 	/* compute alternate max packet sizes for vbi */
-	dev->vbi_mode.alt_max_pkt_size = devm_kmalloc_array(&interface->dev, 32,
-							    dev->vbi_mode.num_alt, GFP_KERNEL);
+	dev->vbi_mode.alt_max_pkt_size =
+		kmalloc_array(dev->vbi_mode.num_alt, sizeof(unsigned int), GFP_KERNEL);
 	if (dev->vbi_mode.alt_max_pkt_size == NULL)
 		return -ENOMEM;
 
@@ -1662,9 +1697,8 @@ static int cx231xx_init_v4l2(struct cx231xx *dev,
 		 "sliced CC EndPoint Addr 0x%x, Alternate settings: %i\n",
 		 dev->sliced_cc_mode.end_point_addr,
 		 dev->sliced_cc_mode.num_alt);
-	dev->sliced_cc_mode.alt_max_pkt_size = devm_kmalloc_array(&interface->dev, 32,
-								  dev->sliced_cc_mode.num_alt,
-								  GFP_KERNEL);
+	dev->sliced_cc_mode.alt_max_pkt_size =
+		kmalloc_array(dev->sliced_cc_mode.num_alt, sizeof(unsigned int), GFP_KERNEL);
 	if (dev->sliced_cc_mode.alt_max_pkt_size == NULL)
 		return -ENOMEM;
 
@@ -1728,7 +1762,7 @@ static int cx231xx_usb_probe(struct usb_interface *interface,
 	udev = usb_get_dev(interface_to_usbdev(interface));
 
 	/* allocate memory for our device state and initialize it */
-	dev = devm_kzalloc(&interface->dev, sizeof(*dev), GFP_KERNEL);
+	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
 	if (dev == NULL) {
 		retval = -ENOMEM;
 		goto err_if;
@@ -1749,7 +1783,7 @@ static int cx231xx_usb_probe(struct usb_interface *interface,
 	dev->xc_fw_load_done = 0;
 	dev->has_alsa_audio = 1;
 	dev->power_mode = -1;
-	atomic_set(&dev->devlist_count, 0);
+	INIT_LIST_HEAD(&dev->devlist);
 
 	/* 0 - vbi ; 1 -sliced cc mode */
 	dev->vbi_or_sliced_cc_mode = 0;
@@ -1763,6 +1797,10 @@ static int cx231xx_usb_probe(struct usb_interface *interface,
 	dev->mode_tv = 0;
 
 	dev->USE_ISO = transfer_mode;
+
+	/* Always bulk: isochronous is far less steady on this stick. */
+	if (dev->model == CX231XX_BOARD_AVERMEDIA_H830)
+		dev->USE_ISO = 0;
 
 	switch (udev->speed) {
 	case USB_SPEED_LOW:
@@ -1817,20 +1855,21 @@ static int cx231xx_usb_probe(struct usb_interface *interface,
 #ifdef CONFIG_MEDIA_CONTROLLER
 	dev->v4l2_dev.mdev = dev->media_dev;
 #endif
+	dev->v4l2_dev.release = cx231xx_free_device;
 	retval = v4l2_device_register(&interface->dev, &dev->v4l2_dev);
 	if (retval) {
 		dev_err(d, "v4l2_device_register failed\n");
 		goto err_v4l2;
 	}
 
-	/* allocate device struct */
+	get_device(dev->dev);
 	retval = cx231xx_init_dev(dev, udev, nr);
 	if (retval)
 		goto err_init;
 
-	retval = cx231xx_init_v4l2(dev, udev, interface, isoc_pipe);
+	retval = cx231xx_init_v4l2(dev, udev, isoc_pipe);
 	if (retval)
-		goto err_init;
+		goto err_video_alt;
 
 	if (dev->current_pcb_config.ts1_source != 0xff) {
 		/* compute alternate max packet sizes for TS1 */
@@ -1858,9 +1897,8 @@ static int cx231xx_usb_probe(struct usb_interface *interface,
 			 dev->ts1_mode.end_point_addr,
 			 dev->ts1_mode.num_alt);
 
-		dev->ts1_mode.alt_max_pkt_size = devm_kmalloc_array(&interface->dev, 32,
-								    dev->ts1_mode.num_alt,
-								    GFP_KERNEL);
+		dev->ts1_mode.alt_max_pkt_size =
+			kmalloc_array(dev->ts1_mode.num_alt, sizeof(unsigned int), GFP_KERNEL);
 		if (dev->ts1_mode.alt_max_pkt_size == NULL) {
 			retval = -ENOMEM;
 			goto err_video_alt;
@@ -1893,92 +1931,71 @@ static int cx231xx_usb_probe(struct usb_interface *interface,
 	if (dev->model == CX231XX_BOARD_CNXT_RDE_253S)
 		cx231xx_sleep_s5h1432(dev);
 
-	/* load other modules required */
-	request_modules(dev);
+	/*
+	 * Programs can open the nodes right away, so find the endpoints first.
+	 */
+	if (dev->board.has_417 && cx231xx_417_register(dev) < 0)
+		dev_err(dev->dev, "Failed to register 417 on VID_B\n");
+
+	retval = cx231xx_register_analog_devices(dev);
+	if (retval)
+		goto err_analog;
 
 #ifdef CONFIG_MEDIA_CONTROLLER
-	/* Init entities at the Media Controller */
 	cx231xx_v4l2_create_entities(dev);
-
 	retval = v4l2_mc_create_media_graph(dev->media_dev);
 	if (!retval)
 		retval = media_device_register(dev->media_dev);
-#endif
 	if (retval < 0)
-		cx231xx_release_resources(dev);
-	return retval;
+		goto err_analog;
+#endif
+	cx231xx_ir_init(dev);
+	cx231xx_init_extension(dev);
+	request_modules(dev);
+	return 0;
 
+err_analog:
+	cx231xx_disconnect_nodes(dev);
 err_video_alt:
-	/* cx231xx_uninit_dev: */
-	cx231xx_close_extension(dev);
-	cx231xx_ir_exit(dev);
-	cx231xx_release_analog_resources(dev);
-	cx231xx_417_unregister(dev);
-	cx231xx_remove_from_devlist(dev);
 	cx231xx_dev_uninit(dev);
 err_init:
+	usb_set_intfdata(interface, NULL);
 	v4l2_device_unregister(&dev->v4l2_dev);
+	v4l2_device_put(&dev->v4l2_dev);
+	return retval;
+
 err_v4l2:
-	cx231xx_unregister_media_device(dev);
+#ifdef CONFIG_MEDIA_CONTROLLER
+	media_device_cleanup(dev->media_dev);
+	kfree(dev->media_dev);
+#endif
 err_media_init:
 	usb_set_intfdata(interface, NULL);
 err_if:
+	kfree(dev);
 	usb_put_dev(udev);
 	clear_bit(nr, &cx231xx_devused);
 	return retval;
 }
 
-/*
- * cx231xx_usb_disconnect()
- * called when the device gets disconnected
- * video device will be unregistered on v4l2_close in case it is still open
- */
 static void cx231xx_usb_disconnect(struct usb_interface *interface)
 {
-	struct cx231xx *dev;
+	struct cx231xx *dev = usb_get_intfdata(interface);
 
-	dev = usb_get_intfdata(interface);
 	usb_set_intfdata(interface, NULL);
-
 	if (!dev)
 		return;
 
-	if (!dev->udev)
-		return;
-
-	dev->state |= DEV_DISCONNECTED;
-
 	flush_request_modules(dev);
-
-	/* wait until all current v4l2 io is finished then deallocate
-	   resources */
-	mutex_lock(&dev->lock);
-
-	wake_up_interruptible_all(&dev->open);
-
-	if (dev->users) {
-		dev_warn(dev->dev,
-			 "device %s is open! Deregistration and memory deallocation are deferred on close.\n",
-			 video_device_node_name(&dev->vdev));
-
-		/* Even having users, it is safe to remove the RC i2c driver */
-		cx231xx_ir_exit(dev);
-
-		if (dev->USE_ISO)
-			cx231xx_uninit_isoc(dev);
-		else
-			cx231xx_uninit_bulk(dev);
-		wake_up_interruptible(&dev->wait_frame);
-		wake_up_interruptible(&dev->wait_stream);
-	} else {
-	}
-
+	cx231xx_disconnect_nodes(dev);
 	cx231xx_close_extension(dev);
-
-	mutex_unlock(&dev->lock);
-
-	if (!dev->users)
-		cx231xx_release_resources(dev);
+	cx231xx_ir_exit(dev);
+	cx231xx_dev_uninit(dev);
+	v4l2_device_unregister(&dev->v4l2_dev);
+#ifdef CONFIG_MEDIA_CONTROLLER
+	media_device_unregister(dev->media_dev);
+#endif
+	v4l2_device_put(&dev->v4l2_dev);
 }
 
 static struct usb_driver cx231xx_usb_driver = {

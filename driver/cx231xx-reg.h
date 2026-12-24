@@ -4,6 +4,7 @@
 	       USB video capture devices
 
    Copyright (C) 2008 <srinivasa.deevi at conexant dot com>
+   Modified 2026 for the AVerMedia H830
 
  */
 
@@ -781,6 +782,7 @@
 #define      STD_DET_CTL              0x808
 #define      STD_DET_CTL_AUD_CTL      0x808    /* Byte 1 in STD_DET_CTL */
 #define      STD_DET_CTL_PREF_MODE    0x809    /* Byte 2 in STD_DET_CTL */
+#define      STD_DET_CTL_SPARE_CTL0   0x80b    /* Byte 4 in STD_DET_CTL */
 #define      FLD_SPARE_CTL0           0xff000000
 #define      FLD_DIS_DBX              0x00800000
 #define      FLD_DIS_BTSC             0x00400000

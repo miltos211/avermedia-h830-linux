@@ -4,6 +4,7 @@
  *
  *  Copyright (C) 2008 <srinivasa.deevi at conexant dot com>
  *       Based on em28xx driver
+ *  Modified 2026 for the AVerMedia H830
  */
 
 #include "cx231xx.h"
@@ -28,52 +29,110 @@ MODULE_PARM_DESC(debug, "activates debug info");
 
 static int index[SNDRV_CARDS] = SNDRV_DEFAULT_IDX;
 
-static int cx231xx_isoc_audio_deinit(struct cx231xx *dev)
+/*
+ * The endpoint can go quiet while its URBs still complete, and ALSA would then
+ * wait forever. So fail the capture after this long without data.
+ */
+static int audio_stall_ms = 2000;
+module_param(audio_stall_ms, int, 0644);
+MODULE_PARM_DESC(audio_stall_ms,
+		 "ms without audio data before the capture is failed (0 = never)");
+
+static void cx231xx_audio_abort(struct cx231xx *dev, snd_pcm_state_t state)
 {
-	int i;
+	struct snd_pcm_substream *substream = dev->adev.capture_pcm_substream;
+	unsigned long flags;
 
-	dev_dbg(dev->dev, "Stopping isoc\n");
+	if (!substream || !atomic_xchg(&dev->stream_started, 0))
+		return;
 
-	for (i = 0; i < CX231XX_AUDIO_BUFS; i++) {
-		if (dev->adev.urb[i]) {
-			if (!irqs_disabled())
-				usb_kill_urb(dev->adev.urb[i]);
-			else
-				usb_unlink_urb(dev->adev.urb[i]);
+	atomic_set(&dev->adev.urb_errors, 0);
 
-			usb_free_urb(dev->adev.urb[i]);
-			dev->adev.urb[i] = NULL;
-
-			kfree(dev->adev.transfer_buffer[i]);
-			dev->adev.transfer_buffer[i] = NULL;
-		}
-	}
-
-	return 0;
+	snd_pcm_stream_lock_irqsave(substream, flags);
+	if (snd_pcm_running(substream))
+		snd_pcm_stop(substream, state);
+	snd_pcm_stream_unlock_irqrestore(substream, flags);
 }
 
-static int cx231xx_bulk_audio_deinit(struct cx231xx *dev)
+static inline void cx231xx_audio_saw_data(struct cx231xx *dev)
 {
-	int i;
+	WRITE_ONCE(dev->adev.last_data, jiffies);
+	atomic_set(&dev->adev.urb_errors, 0);
+	atomic_set(&dev->adev.stalls, 0);
+}
 
-	dev_dbg(dev->dev, "Stopping bulk\n");
+static void cx231xx_audio_stall_check(struct work_struct *work)
+{
+	struct cx231xx_audio *adev = container_of(to_delayed_work(work),
+						  struct cx231xx_audio,
+						  stall_work);
+	struct cx231xx *dev = container_of(adev, struct cx231xx, adev);
+	unsigned long timeout, last;
 
-	for (i = 0; i < CX231XX_AUDIO_BUFS; i++) {
-		if (dev->adev.urb[i]) {
-			if (!irqs_disabled())
-				usb_kill_urb(dev->adev.urb[i]);
-			else
-				usb_unlink_urb(dev->adev.urb[i]);
-
-			usb_free_urb(dev->adev.urb[i]);
-			dev->adev.urb[i] = NULL;
-
-			kfree(dev->adev.transfer_buffer[i]);
-			dev->adev.transfer_buffer[i] = NULL;
-		}
+	if (audio_stall_ms <= 0 || !atomic_read(&dev->stream_started)) {
+		dev_dbg(dev->dev, "stall check: not streaming, stopping\n");
+		return;
 	}
 
-	return 0;
+	last = READ_ONCE(adev->last_data);
+	timeout = msecs_to_jiffies(audio_stall_ms);
+	dev_dbg(dev->dev, "stall check: silent for %u ms (limit %d)\n",
+		jiffies_to_msecs(jiffies - last), audio_stall_ms);
+
+	if (time_after(jiffies, last + timeout)) {
+		bool dead = atomic_inc_return(&adev->stalls) >= CX231XX_AUDIO_MAX_STALLS;
+
+		dev_err(dev->dev,
+			"no audio data for %u ms (stall %u); %s\n",
+			jiffies_to_msecs(jiffies - last),
+			atomic_read(&adev->stalls),
+			dead ? "declaring the stream dead" : "failing the capture");
+
+		cx231xx_audio_abort(dev, dead ? SNDRV_PCM_STATE_DISCONNECTED
+					      : SNDRV_PCM_STATE_XRUN);
+		return;
+	}
+
+	schedule_delayed_work(&adev->stall_work, max(timeout / 2, 1UL));
+}
+
+/* Only the trigger worker owns the URB arrays, including partial starts. */
+static void cx231xx_audio_drain(struct cx231xx *dev)
+{
+	struct cx231xx_audio *adev = &dev->adev;
+	unsigned int pipe;
+	int i, ret;
+
+	cancel_delayed_work_sync(&adev->stall_work);
+
+	/*
+	 * Stop the bridge before the URBs. If it keeps sending with nobody
+	 * reading, the endpoint halts and the next capture gets -EPIPE.
+	 */
+	if (adev->ep_enabled) {
+		mutex_lock(&dev->lock);
+		if (!(dev->state & DEV_DISCONNECTED))
+			cx231xx_capture_start(dev, 0, Audio);
+		mutex_unlock(&dev->lock);
+		adev->ep_enabled = false;
+	}
+
+	for (i = 0; i < CX231XX_AUDIO_BUFS; i++) {
+		if (adev->urb[i]) {
+			usb_kill_urb(adev->urb[i]);
+			usb_free_urb(adev->urb[i]);
+			adev->urb[i] = NULL;
+		}
+		kfree(adev->transfer_buffer[i]);
+		adev->transfer_buffer[i] = NULL;
+	}
+
+	pipe = xchg(&adev->halted_pipe, 0);
+	if (pipe && !(dev->state & DEV_DISCONNECTED)) {
+		ret = usb_clear_halt(dev->udev, pipe);
+		dev_info(dev->dev, "audio endpoint halt cleared: %s (%d)\n",
+			 ret ? "failed" : "ok", ret);
+	}
 }
 
 static void cx231xx_audio_isocirq(struct urb *urb)
@@ -88,8 +147,10 @@ static void cx231xx_audio_isocirq(struct urb *urb)
 	struct snd_pcm_substream *substream;
 	struct snd_pcm_runtime *runtime;
 
-	if (dev->state & DEV_DISCONNECTED)
+	if (dev->state & DEV_DISCONNECTED) {
+		cx231xx_audio_abort(dev, SNDRV_PCM_STATE_DISCONNECTED);
 		return;
+	}
 
 	switch (urb->status) {
 	case 0:		/* success */
@@ -99,9 +160,25 @@ static void cx231xx_audio_isocirq(struct urb *urb)
 	case -ENOENT:
 	case -ESHUTDOWN:
 		return;
+	case -EPIPE:
+		/*
+		 * Do not resubmit: only usb_clear_halt() helps, and that needs
+		 * process context.
+		 */
+		if (!xchg(&dev->adev.halted_pipe, urb->pipe))
+			dev_err(dev->dev, "audio endpoint halted (-EPIPE)\n");
+		cx231xx_audio_abort(dev, SNDRV_PCM_STATE_DISCONNECTED);
+		return;
 	default:		/* error */
 		dev_dbg(dev->dev, "urb completion error %d.\n",
 			urb->status);
+		if (atomic_inc_return(&dev->adev.urb_errors) > CX231XX_AUDIO_MAX_URB_ERRORS) {
+			dev_err(dev->dev,
+				"%u consecutive audio urb errors, last %d; failing the capture\n",
+				atomic_read(&dev->adev.urb_errors), urb->status);
+			cx231xx_audio_abort(dev, SNDRV_PCM_STATE_XRUN);
+			return;
+		}
 		break;
 	}
 
@@ -123,6 +200,13 @@ static void cx231xx_audio_isocirq(struct urb *urb)
 			if (!length)
 				continue;
 
+			cx231xx_audio_saw_data(dev);
+
+			/* The ring copy below handles at most one wrap. */
+			if (length > runtime->buffer_size) {
+				cx231xx_audio_abort(dev, SNDRV_PCM_STATE_XRUN);
+				return;
+			}
 			oldptr = dev->adev.hwptr_done_capture;
 			if (oldptr + length >= runtime->buffer_size) {
 				unsigned int cnt;
@@ -164,6 +248,7 @@ static void cx231xx_audio_isocirq(struct urb *urb)
 		dev_err(dev->dev,
 			"resubmit of audio urb failed (error=%i)\n",
 			status);
+		cx231xx_audio_abort(dev, SNDRV_PCM_STATE_XRUN);
 	}
 	return;
 }
@@ -179,8 +264,10 @@ static void cx231xx_audio_bulkirq(struct urb *urb)
 	struct snd_pcm_substream *substream;
 	struct snd_pcm_runtime *runtime;
 
-	if (dev->state & DEV_DISCONNECTED)
+	if (dev->state & DEV_DISCONNECTED) {
+		cx231xx_audio_abort(dev, SNDRV_PCM_STATE_DISCONNECTED);
 		return;
+	}
 
 	switch (urb->status) {
 	case 0:		/* success */
@@ -190,9 +277,21 @@ static void cx231xx_audio_bulkirq(struct urb *urb)
 	case -ENOENT:
 	case -ESHUTDOWN:
 		return;
+	case -EPIPE:
+		if (!xchg(&dev->adev.halted_pipe, urb->pipe))
+			dev_err(dev->dev, "audio endpoint halted (-EPIPE)\n");
+		cx231xx_audio_abort(dev, SNDRV_PCM_STATE_DISCONNECTED);
+		return;
 	default:		/* error */
 		dev_dbg(dev->dev, "urb completion error %d.\n",
 			urb->status);
+		if (atomic_inc_return(&dev->adev.urb_errors) > CX231XX_AUDIO_MAX_URB_ERRORS) {
+			dev_err(dev->dev,
+				"%u consecutive audio urb errors, last %d; failing the capture\n",
+				atomic_read(&dev->adev.urb_errors), urb->status);
+			cx231xx_audio_abort(dev, SNDRV_PCM_STATE_XRUN);
+			return;
+		}
 		break;
 	}
 
@@ -210,6 +309,13 @@ static void cx231xx_audio_bulkirq(struct urb *urb)
 				     stride;
 			cp = (unsigned char *)urb->transfer_buffer;
 
+			if (length)
+				cx231xx_audio_saw_data(dev);
+
+			if (length > runtime->buffer_size) {
+				cx231xx_audio_abort(dev, SNDRV_PCM_STATE_XRUN);
+				return;
+			}
 			oldptr = dev->adev.hwptr_done_capture;
 			if (oldptr + length >= runtime->buffer_size) {
 				unsigned int cnt;
@@ -251,6 +357,7 @@ static void cx231xx_audio_bulkirq(struct urb *urb)
 		dev_err(dev->dev,
 			"resubmit of audio urb failed (error=%i)\n",
 			status);
+		cx231xx_audio_abort(dev, SNDRV_PCM_STATE_XRUN);
 	}
 	return;
 }
@@ -278,13 +385,8 @@ static int cx231xx_init_audio_isoc(struct cx231xx *dev)
 
 		memset(dev->adev.transfer_buffer[i], 0x80, sb_size);
 		urb = usb_alloc_urb(CX231XX_ISO_NUM_AUDIO_PACKETS, GFP_ATOMIC);
-		if (!urb) {
-			for (j = 0; j < i; j++) {
-				usb_free_urb(dev->adev.urb[j]);
-				kfree(dev->adev.transfer_buffer[j]);
-			}
+		if (!urb)
 			return -ENOMEM;
-		}
 
 		urb->dev = dev->udev;
 		urb->context = dev;
@@ -307,10 +409,8 @@ static int cx231xx_init_audio_isoc(struct cx231xx *dev)
 
 	for (i = 0; i < CX231XX_AUDIO_BUFS; i++) {
 		errCode = usb_submit_urb(dev->adev.urb[i], GFP_ATOMIC);
-		if (errCode < 0) {
-			cx231xx_isoc_audio_deinit(dev);
+		if (errCode < 0)
 			return errCode;
-		}
 	}
 
 	return errCode;
@@ -331,7 +431,6 @@ static int cx231xx_init_audio_bulk(struct cx231xx *dev)
 
 	for (i = 0; i < CX231XX_AUDIO_BUFS; i++) {
 		struct urb *urb;
-		int j;
 
 		dev->adev.transfer_buffer[i] = kmalloc(sb_size, GFP_ATOMIC);
 		if (!dev->adev.transfer_buffer[i])
@@ -339,13 +438,8 @@ static int cx231xx_init_audio_bulk(struct cx231xx *dev)
 
 		memset(dev->adev.transfer_buffer[i], 0x80, sb_size);
 		urb = usb_alloc_urb(CX231XX_NUM_AUDIO_PACKETS, GFP_ATOMIC);
-		if (!urb) {
-			for (j = 0; j < i; j++) {
-				usb_free_urb(dev->adev.urb[j]);
-				kfree(dev->adev.transfer_buffer[j]);
-			}
+		if (!urb)
 			return -ENOMEM;
-		}
 
 		urb->dev = dev->udev;
 		urb->context = dev;
@@ -362,10 +456,8 @@ static int cx231xx_init_audio_bulk(struct cx231xx *dev)
 
 	for (i = 0; i < CX231XX_AUDIO_BUFS; i++) {
 		errCode = usb_submit_urb(dev->adev.urb[i], GFP_ATOMIC);
-		if (errCode < 0) {
-			cx231xx_bulk_audio_deinit(dev);
+		if (errCode < 0)
 			return errCode;
-		}
 	}
 
 	return errCode;
@@ -396,83 +488,73 @@ static int snd_cx231xx_capture_open(struct snd_pcm_substream *substream)
 {
 	struct cx231xx *dev = snd_pcm_substream_chip(substream);
 	struct snd_pcm_runtime *runtime = substream->runtime;
-	int ret = 0;
-
-	dev_dbg(dev->dev,
-		"opening device and trying to acquire exclusive lock\n");
-
-	if (dev->state & DEV_DISCONNECTED) {
-		dev_err(dev->dev,
-			"Can't open. the device was removed.\n");
-		return -ENODEV;
-	}
-
-	/* set alternate setting for audio interface */
-	/* 1 - 48000 samples per sec */
-	mutex_lock(&dev->lock);
-	if (dev->USE_ISO)
-		ret = cx231xx_set_alt_setting(dev, INDEX_AUDIO, 1);
-	else
-		ret = cx231xx_set_alt_setting(dev, INDEX_AUDIO, 0);
-	mutex_unlock(&dev->lock);
-	if (ret < 0) {
-		dev_err(dev->dev,
-			"failed to set alternate setting !\n");
-
-		return ret;
-	}
+	int ret;
 
 	runtime->hw = snd_cx231xx_hw_capture;
+	ret = snd_pcm_hw_constraint_integer(runtime, SNDRV_PCM_HW_PARAM_PERIODS);
+	if (ret < 0)
+		return ret;
 
 	mutex_lock(&dev->lock);
-	/* inform hardware to start streaming */
-	ret = cx231xx_capture_start(dev, 1, Audio);
+	if (dev->state & DEV_DISCONNECTED) {
+		ret = -ENODEV;
+		goto out;
+	}
 
+	/* PCM may open before the application selects FM or video. */
+	mutex_lock(&dev->mode_lock);
+	if (dev->mode_active == H830_MODE_DVB) {
+		mutex_unlock(&dev->mode_lock);
+		ret = -EBUSY;
+		goto out;
+	}
 	dev->adev.users++;
-	mutex_unlock(&dev->lock);
+	mutex_unlock(&dev->mode_lock);
 
-	snd_pcm_hw_constraint_integer(runtime, SNDRV_PCM_HW_PARAM_PERIODS);
+	ret = cx231xx_set_alt_setting(dev, INDEX_AUDIO, dev->USE_ISO ? 1 : 0);
+	if (ret < 0)
+		goto release;
 	dev->adev.capture_pcm_substream = substream;
 	runtime->private_data = dev;
+	ret = 0;
+	goto out;
+release:
+	mutex_lock(&dev->mode_lock);
+	dev->adev.users--;
+	mutex_unlock(&dev->mode_lock);
+out:
+	mutex_unlock(&dev->lock);
+	return ret;
+}
 
+/* ALSA may free runtime buffers before ->close, or prepare after XRUN. */
+static void cx231xx_audio_stop_sync(struct cx231xx *dev)
+{
+	atomic_set(&dev->stream_started, 0);
+	schedule_work(&dev->wq_trigger);
+	flush_work(&dev->wq_trigger);
+}
+
+static int snd_cx231xx_sync_stop(struct snd_pcm_substream *substream)
+{
+	cx231xx_audio_stop_sync(snd_pcm_substream_chip(substream));
 	return 0;
 }
 
 static int snd_cx231xx_pcm_close(struct snd_pcm_substream *substream)
 {
-	int ret;
 	struct cx231xx *dev = snd_pcm_substream_chip(substream);
 
-	dev_dbg(dev->dev, "closing device\n");
-
-	/* inform hardware to stop streaming */
+	cx231xx_audio_stop_sync(dev);
+	dev->adev.capture_pcm_substream = NULL;
 	mutex_lock(&dev->lock);
-	ret = cx231xx_capture_start(dev, 0, Audio);
-
-	/* set alternate setting for audio interface */
-	/* 1 - 48000 samples per sec */
-	ret = cx231xx_set_alt_setting(dev, INDEX_AUDIO, 0);
-	if (ret < 0) {
-		dev_err(dev->dev,
-			"failed to set alternate setting !\n");
-
-		mutex_unlock(&dev->lock);
-		return ret;
-	}
-
+	if (!(dev->state & DEV_DISCONNECTED))
+		cx231xx_set_alt_setting(dev, INDEX_AUDIO, 0);
+	mutex_lock(&dev->mode_lock);
 	dev->adev.users--;
+	mutex_unlock(&dev->mode_lock);
+	cx231xx_release_analog_mode(dev);
 	mutex_unlock(&dev->lock);
-
-	if (dev->adev.users == 0 && dev->adev.shutdown == 1) {
-		dev_dbg(dev->dev, "audio users: %d\n", dev->adev.users);
-		dev_dbg(dev->dev, "disabling audio stream!\n");
-		dev->adev.shutdown = 0;
-		dev_dbg(dev->dev, "released lock\n");
-		if (atomic_read(&dev->stream_started) > 0) {
-			atomic_set(&dev->stream_started, 0);
-			schedule_work(&dev->wq_trigger);
-		}
-	}
 	return 0;
 }
 
@@ -489,19 +571,68 @@ static int snd_cx231xx_prepare(struct snd_pcm_substream *substream)
 static void audio_trigger(struct work_struct *work)
 {
 	struct cx231xx *dev = container_of(work, struct cx231xx, wq_trigger);
+	int ret;
 
-	if (atomic_read(&dev->stream_started)) {
-		dev_dbg(dev->dev, "starting capture");
-		if (is_fw_load(dev) == 0)
-			cx25840_call(dev, core, load_fw);
-		if (dev->USE_ISO)
-			cx231xx_init_audio_isoc(dev);
-		else
-			cx231xx_init_audio_bulk(dev);
-	} else {
-		dev_dbg(dev->dev, "stopping capture");
-		cx231xx_isoc_audio_deinit(dev);
+	/*
+	 * A stop and a start can arrive as one, so old URBs may still be
+	 * running.
+	 */
+	cx231xx_audio_drain(dev);
+	if (!atomic_read(&dev->stream_started) || (dev->state & DEV_DISCONNECTED))
+		return;
+
+	mutex_lock(&dev->lock);
+	ret = dev->state & DEV_DISCONNECTED ? -ENODEV : is_fw_load(dev);
+	if (ret == 0) {
+		dev->radio_configured = false;
+		ret = cx25840_call(dev, core, load_fw);
 	}
+	mutex_unlock(&dev->lock);
+	if (ret < 0)
+		goto failed;
+
+	atomic_set(&dev->adev.urb_errors, 0);
+	/* No URBs are queued yet, so a halt left by an earlier user can go. */
+	if (!dev->USE_ISO) {
+		ret = usb_clear_halt(dev->udev, usb_rcvbulkpipe(dev->udev,
+						dev->adev.end_point_addr));
+		if (ret < 0)
+			goto failed;
+	}
+
+	ret = dev->USE_ISO ? cx231xx_init_audio_isoc(dev) :
+			     cx231xx_init_audio_bulk(dev);
+	if (ret < 0)
+		goto failed;
+
+	/* The stream may have been stopped in the meantime. */
+	mutex_lock(&dev->lock);
+	if (!atomic_read(&dev->stream_started)) {
+		mutex_unlock(&dev->lock);
+		cx231xx_audio_drain(dev);
+		return;
+	}
+	if (dev->state & DEV_DISCONNECTED) {
+		ret = -ENODEV;
+	} else {
+		dev->adev.ep_enabled = true;
+		ret = cx231xx_capture_start(dev, 1, Audio);
+	}
+	mutex_unlock(&dev->lock);
+	if (ret < 0)
+		goto failed;
+
+	WRITE_ONCE(dev->adev.last_data, jiffies);
+	if (audio_stall_ms > 0 && atomic_read(&dev->stream_started))
+		schedule_delayed_work(&dev->adev.stall_work,
+			max(msecs_to_jiffies(audio_stall_ms) / 2, 1UL));
+	return;
+
+failed:
+	dev_err(dev->dev, "audio startup failed: %d\n", ret);
+	cx231xx_audio_abort(dev, ret == -ENODEV || ret == -EPIPE ?
+			   SNDRV_PCM_STATE_DISCONNECTED : SNDRV_PCM_STATE_XRUN);
+	cx231xx_audio_drain(dev);
 }
 
 static int snd_cx231xx_capture_trigger(struct snd_pcm_substream *substream,
@@ -514,6 +645,10 @@ static int snd_cx231xx_capture_trigger(struct snd_pcm_substream *substream,
 		return -ENODEV;
 
 	spin_lock(&dev->adev.slock);
+	if (dev->adev.shutdown) {
+		spin_unlock(&dev->adev.slock);
+		return -ENODEV;
+	}
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 		atomic_set(&dev->stream_started, 1);
@@ -525,9 +660,9 @@ static int snd_cx231xx_capture_trigger(struct snd_pcm_substream *substream,
 		retval = -EINVAL;
 		break;
 	}
+	if (!retval)
+		schedule_work(&dev->wq_trigger);
 	spin_unlock(&dev->adev.slock);
-
-	schedule_work(&dev->wq_trigger);
 
 	return retval;
 }
@@ -551,10 +686,19 @@ static snd_pcm_uframes_t snd_cx231xx_capture_pointer(struct snd_pcm_substream
 static const struct snd_pcm_ops snd_cx231xx_pcm_capture = {
 	.open = snd_cx231xx_capture_open,
 	.close = snd_cx231xx_pcm_close,
+	.sync_stop = snd_cx231xx_sync_stop,
 	.prepare = snd_cx231xx_prepare,
 	.trigger = snd_cx231xx_capture_trigger,
 	.pointer = snd_cx231xx_capture_pointer,
 };
+
+/* A PCM or mixer descriptor can outlive USB disconnect. */
+static void cx231xx_card_free(struct snd_card *card)
+{
+	struct cx231xx *dev = card->private_data;
+
+	v4l2_device_put(&dev->v4l2_dev);
+}
 
 static int cx231xx_audio_init(struct cx231xx *dev)
 {
@@ -581,6 +725,9 @@ static int cx231xx_audio_init(struct cx231xx *dev)
 	if (err < 0)
 		return err;
 
+	v4l2_device_get(&dev->v4l2_dev);
+	card->private_data = dev;
+	card->private_free = cx231xx_card_free;
 	spin_lock_init(&adev->slock);
 	err = snd_pcm_new(card, "Cx231xx Audio", 0, 0, 1, &pcm);
 	if (err < 0)
@@ -597,12 +744,8 @@ static int cx231xx_audio_init(struct cx231xx *dev)
 	strscpy(card->longname, "Conexant cx231xx Audio", sizeof(card->longname));
 
 	INIT_WORK(&dev->wq_trigger, audio_trigger);
-
-	err = snd_card_register(card);
-	if (err < 0)
-		goto err_free_card;
-
-	adev->sndcard = card;
+	INIT_DELAYED_WORK(&dev->adev.stall_work, cx231xx_audio_stall_check);
+	adev->shutdown = false;
 	adev->udev = dev->udev;
 
 	/* compute alternate max packet sizes for Audio */
@@ -621,6 +764,10 @@ static int cx231xx_audio_init(struct cx231xx *dev)
 			bEndpointAddress;
 
 	adev->num_alt = uif->num_altsetting;
+	if (dev->USE_ISO && adev->num_alt < 2) {
+		err = -ENODEV;
+		goto err_free_card;
+	}
 	dev_info(dev->dev,
 		"audio EndPoint Addr 0x%x, Alternate settings: %i\n",
 		adev->end_point_addr, adev->num_alt);
@@ -647,6 +794,14 @@ static int cx231xx_audio_init(struct cx231xx *dev)
 			adev->alt_max_pkt_size[i]);
 	}
 
+	/*
+	 * Programs can open the PCM from here on, so the endpoints must be
+	 * known.
+	 */
+	err = snd_card_register(card);
+	if (err < 0)
+		goto err_free_pkt_size;
+	adev->sndcard = card;
 	return 0;
 
 err_free_pkt_size:
@@ -670,8 +825,13 @@ static int cx231xx_audio_fini(struct cx231xx *dev)
 	}
 
 	if (dev->adev.sndcard) {
+		spin_lock_irq(&dev->adev.slock);
+		dev->adev.shutdown = true;
+		spin_unlock_irq(&dev->adev.slock);
+		cx231xx_audio_stop_sync(dev);
 		snd_card_free_when_closed(dev->adev.sndcard);
 		kfree(dev->adev.alt_max_pkt_size);
+		dev->adev.alt_max_pkt_size = NULL;
 		dev->adev.sndcard = NULL;
 	}
 

@@ -4,6 +4,7 @@
  *
  * Copyright (C) 2009 Antti Palosaari <crope@iki.fi>
  * Copyright (C) 2012 Antti Palosaari <crope@iki.fi>
+ * Modified 2026 for the AVerMedia H830
  */
 
 #ifndef AF9033_H
@@ -35,6 +36,7 @@ struct af9033_config {
 #define AF9033_TUNER_FC0012      0x2e /* Fitipower FC0012 */
 #define AF9033_TUNER_MXL5007T    0xa0 /* MaxLinear MxL5007T */
 #define AF9033_TUNER_TDA18218    0xa1 /* NXP TDA 18218HN */
+#define AF9033_TUNER_TDA18271    0x1b /* NXP TDA 18271HDC2 */
 #define AF9033_TUNER_FC2580      0x32 /* FCI FC2580 */
 /* 50-5f Omega */
 #define AF9033_TUNER_IT9135_38   0x38 /* Omega */
@@ -53,6 +55,8 @@ struct af9033_config {
 #define AF9033_TS_MODE_PARALLEL  1
 #define AF9033_TS_MODE_SERIAL    2
 	u8 ts_mode:2;
+	/* Zero means not measured yet. */
+	u8 unreliable_stats:1;
 
 	/*
 	 * input spectrum inversion
