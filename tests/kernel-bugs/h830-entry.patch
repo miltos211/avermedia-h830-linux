@@ -1,0 +1,56 @@
+Minimal H830 support for the kernel's own cx231xx, to run the tests here on a
+driver that still has the bugs. No TV and no radio. Applies to 6.12.122 and
+7.4-rc1. In the kernel source:
+
+    patch -p1 < h830-entry.patch
+
+diff --git a/drivers/media/usb/cx231xx/cx231xx-cards.c b/drivers/media/usb/cx231xx/cx231xx-cards.c
+index e24c29996..79fb12fac 100644
+--- a/drivers/media/usb/cx231xx/cx231xx-cards.c
++++ b/drivers/media/usb/cx231xx/cx231xx-cards.c
+@@ -988,6 +988,24 @@ struct cx231xx_board cx231xx_boards[] = {
+ 			.gpio = NULL,
+ 		} },
+ 	},
++	[CX231XX_BOARD_AVERMEDIA_H830] = {
++		.name = "AVerMedia H830 (test only, no tuner)",
++		.tuner_type = TUNER_ABSENT,
++		.tuner_sif_gpio = -1,
++		.tuner_scl_gpio = -1,
++		.tuner_sda_gpio = -1,
++		.decoder = CX231XX_AVDECODER,
++		.output_mode = OUT_MODE_VIP11,
++		.ctl_pin_status_mask = 0xFFFFFFC4,
++		.agc_analog_digital_select_gpio = 0x0c,
++		.norm = V4L2_STD_PAL,
++		.input = {{
++			.type = CX231XX_VMUX_COMPOSITE1,
++			.vmux = CX231XX_VIN_2_1,
++			.amux = CX231XX_AMUX_LINE_IN,
++			.gpio = NULL,
++		} },
++	},
+ };
+ 
+ /* table of devices that work with this driver */
+@@ -1071,6 +1089,8 @@ struct usb_device_id cx231xx_id_table[] = {
+ 	.driver_info = CX231XX_BOARD_ASTROMETA_T2HYBRID},
+ 	{USB_DEVICE(0x199e, 0x8002),
+ 	 .driver_info = CX231XX_BOARD_THE_IMAGING_SOURCE_DFG_USB2_PRO},
++	{USB_DEVICE(0x07ca, 0x0830),
++	 .driver_info = CX231XX_BOARD_AVERMEDIA_H830},
+ 	{},
+ };
+ 
+diff --git a/drivers/media/usb/cx231xx/cx231xx.h b/drivers/media/usb/cx231xx/cx231xx.h
+index f85d054fb..e80c8a806 100644
+--- a/drivers/media/usb/cx231xx/cx231xx.h
++++ b/drivers/media/usb/cx231xx/cx231xx.h
+@@ -70,6 +70,7 @@
+ #define CX231XX_BOARD_THE_IMAGING_SOURCE_DFG_USB2_PRO 25
+ #define CX231XX_BOARD_HAUPPAUGE_935C 26
+ #define CX231XX_BOARD_HAUPPAUGE_975 27
++#define CX231XX_BOARD_AVERMEDIA_H830 28
+ 
+ /* Limits minimum and default number of buffers */
+ #define CX231XX_MIN_BUF                 4
